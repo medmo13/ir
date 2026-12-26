@@ -801,11 +801,11 @@ int32_t ir_vfs_batch_deploy_at(
                 ppos += (size_t)(d_nul - (rel_pairs + ppos)) + 1;
             }
 
-            ir_link_worker_t workers[4];
-            pthread_t tids[4];
-            int spawned[4] = {0, 0, 0, 0};
-            uint32_t chunk = (pair_count + 3u) / 4u;
-            for (int t = 0; t < 4; t++) {
+            ir_link_worker_t workers[8];
+            pthread_t tids[8];
+            int spawned[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            uint32_t chunk = (pair_count + 7u) / 8u;
+            for (int t = 0; t < 8; t++) {
                 uint32_t lo = (uint32_t)t * chunk;
                 uint32_t hi = lo + chunk;
                 if (lo > pair_count) lo = pair_count;
@@ -830,7 +830,7 @@ int32_t ir_vfs_batch_deploy_at(
             }
             ir_link_worker_run(&workers[0]);
             int32_t total_failures = workers[0].failures;
-            for (int t = 1; t < 4; t++) {
+            for (int t = 1; t < 8; t++) {
                 if (spawned[t]) {
                     pthread_join(tids[t], NULL);
                 }

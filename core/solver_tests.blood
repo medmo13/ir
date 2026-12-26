@@ -5,6 +5,11 @@ priv fn prop_status_budget(s: BitsetSolver, lit: DomLit) -> u8 {
     eval_lit_status(s, lit)
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn prop_all_budget(mut s: BitsetSolver) -> Option<u32> {
+    propagate_all(mut s)
+}
+
 priv fn make_simple_vers(raws: [str]) -> Vec<Pep440Version> fails { Pep440Error } {
     let out: Vec<Pep440Version> = []
     for r in raws {
@@ -110,11 +115,15 @@ test "solver emits 5-line UNSAT diagnosis on incompatible pins" {
 
 test "solver literal status check obeys zero-alloc budget" {
     let a = new_pkg_catalog("a", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
-    let s = new_solver([a], marker_true(), default_solve_options())
+    let b = new_pkg_catalog("b", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let s = new_solver([a, b], marker_true(), default_solve_options())
     add_root_req(mut s, 0u32, [1u64 << 1u64], marker_true(), "a==1.0")
-    let lit = s.clauses[0].lits[0]
+    add_dep_clause(mut s, 0u32, [1u64 << 1u64], 1u32, [1u64 << 2u64], marker_true(), "a==1.0 -> b==2.0")
+    let lit = clause_lit(s.clauses[0], 0u64)
     let st = prop_status_budget(s, lit)
     assert st == 2u8
+    let _ = propagate_one_clause(mut s, 0u32)
+    assert prop_all_budget(mut s) is .None
 }
 
 priv fn mask_allows(mask: u64, bit: u64) -> bool {

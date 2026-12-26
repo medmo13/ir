@@ -672,6 +672,44 @@ static int ir_clone_or_linkat(int cas_dfd, const char *rel_src, int sp_dfd, cons
     if (linkat(cas_dfd, rel_src, sp_dfd, rel_dst, 0) == 0) return 0;
     return -errno;
 }
+
+typedef struct {
+    int cas_dfd;
+    int sp_dfd;
+    int32_t prefer_reflink;
+    const char *base;
+    const uint32_t *src_offs;
+    const uint32_t *dst_offs;
+    uint8_t *out_status;
+    uint32_t lo;
+    uint32_t hi;
+    int32_t failures;
+} ir_link_worker_t;
+
+static void *ir_link_worker_run(void *arg) {
+    ir_link_worker_t *w = (ir_link_worker_t *)arg;
+    int32_t fails = 0;
+    for (uint32_t i = w->lo; i < w->hi; i++) {
+        const char *rsrc = w->base + w->src_offs[i];
+        const char *rdst = w->base + w->dst_offs[i];
+        if (rsrc[0] == '\0' || rdst[0] == '\0') {
+            w->out_status[i] = 22;
+            fails++;
+            continue;
+        }
+        int rc = ir_clone_or_linkat(w->cas_dfd, rsrc, w->sp_dfd, rdst, w->prefer_reflink);
+        if (rc == 0 || rc == 1) {
+            w->out_status[i] = 0;
+        } else {
+            int e = -rc;
+            if (e <= 0 || e > 254) e = 255;
+            w->out_status[i] = (uint8_t)e;
+            fails++;
+        }
+    }
+    w->failures = fails;
+    return NULL;
+}
 #endif
 
 // Single-crossing dfd-relative batch mkdirat + linkat engine.
@@ -735,6 +773,77 @@ int32_t ir_vfs_batch_deploy_at(
     }
 
     size_t ppos = 0;
+    if (pair_count >= 512 && pairs_len < 0x7fffffffULL) {
+        uint32_t stack_src[4096];
+        uint32_t stack_dst[4096];
+        uint32_t *src_offs = stack_src;
+        uint32_t *dst_offs = stack_dst;
+        uint32_t *heap_offs = NULL;
+        if (pair_count > 4096) {
+            heap_offs = (uint32_t *)malloc((size_t)pair_count * 2 * sizeof(uint32_t));
+            if (heap_offs) {
+                src_offs = heap_offs;
+                dst_offs = heap_offs + pair_count;
+            }
+        }
+        if (pair_count <= 4096 || heap_offs != NULL) {
+            for (uint32_t i = 0; i < pair_count; i++) {
+                if (ppos >= pairs_len) { free(heap_offs); close(sp_dfd); close(cas_dfd); return -22; }
+                const uint8_t *s_nul = (const uint8_t *)memchr(rel_pairs + ppos, '\0', pairs_len - ppos);
+                if (!s_nul) { free(heap_offs); close(sp_dfd); close(cas_dfd); return -22; }
+                src_offs[i] = (uint32_t)ppos;
+                ppos += (size_t)(s_nul - (rel_pairs + ppos)) + 1;
+
+                if (ppos >= pairs_len) { free(heap_offs); close(sp_dfd); close(cas_dfd); return -22; }
+                const uint8_t *d_nul = (const uint8_t *)memchr(rel_pairs + ppos, '\0', pairs_len - ppos);
+                if (!d_nul) { free(heap_offs); close(sp_dfd); close(cas_dfd); return -22; }
+                dst_offs[i] = (uint32_t)ppos;
+                ppos += (size_t)(d_nul - (rel_pairs + ppos)) + 1;
+            }
+
+            ir_link_worker_t workers[4];
+            pthread_t tids[4];
+            int spawned[4] = {0, 0, 0, 0};
+            uint32_t chunk = (pair_count + 3u) / 4u;
+            for (int t = 0; t < 4; t++) {
+                uint32_t lo = (uint32_t)t * chunk;
+                uint32_t hi = lo + chunk;
+                if (lo > pair_count) lo = pair_count;
+                if (hi > pair_count) hi = pair_count;
+                workers[t].cas_dfd = cas_dfd;
+                workers[t].sp_dfd = sp_dfd;
+                workers[t].prefer_reflink = prefer_reflink;
+                workers[t].base = (const char *)rel_pairs;
+                workers[t].src_offs = src_offs;
+                workers[t].dst_offs = dst_offs;
+                workers[t].out_status = out_status;
+                workers[t].lo = lo;
+                workers[t].hi = hi;
+                workers[t].failures = 0;
+                if (t > 0 && lo < hi) {
+                    if (pthread_create(&tids[t], NULL, ir_link_worker_run, &workers[t]) == 0) {
+                        spawned[t] = 1;
+                    } else {
+                        ir_link_worker_run(&workers[t]);
+                    }
+                }
+            }
+            ir_link_worker_run(&workers[0]);
+            int32_t total_failures = workers[0].failures;
+            for (int t = 1; t < 4; t++) {
+                if (spawned[t]) {
+                    pthread_join(tids[t], NULL);
+                }
+                total_failures += workers[t].failures;
+            }
+            free(heap_offs);
+            close(sp_dfd);
+            close(cas_dfd);
+            return total_failures;
+        }
+        ppos = 0;
+    }
+
     int32_t failures = 0;
     for (uint32_t i = 0; i < pair_count; i++) {
         if (ppos >= pairs_len) { close(sp_dfd); close(cas_dfd); return -22; }

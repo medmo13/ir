@@ -184,3 +184,31 @@ test "audited pep376 record verification passes valid payload and blocks tamperi
     let md5 = "pkg/a.py,md5=d41d8cd98f00b204e9800998ecf8427e,0\n"
     assert (try parse_pep376_record(md5, "x.dist-info/RECORD")) is .Err(_)
 }
+
+test "irwm composite warm metadata round-trips and rejects truncated payload" {
+    let sample = IrPackWarmMeta {
+        verified_record: true
+        files_total: 1113u64
+        py_files: 966u64
+        hybrid_files: [WheelFileRecord {
+            relpath: "pkg00/_fastmath.so"
+            blake3: [0x5au8; 32]
+            size: 16384u64
+            is_exec: true
+        }]
+        scripts: [("pkg00-cli", "pkg00.mod000", "main_cli")]
+        gen_files: ["pkg00/__init__.py", "pkg00/_fastmath.so"]
+    }
+    let enc = encode_irpack_warm_meta(sample)
+    let dec = decode_irpack_warm_meta(enc.view_of()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert dec.verified_record
+    assert dec.files_total == 1113u64 && dec.py_files == 966u64
+    assert dec.hybrid_files.len() == 1u64 && dec.hybrid_files[0].relpath == "pkg00/_fastmath.so"
+    assert dec.scripts.len() == 1u64 && dec.gen_files.len() == 2u64
+    assert (try decode_irpack_warm_meta(enc.view_of()[0..12])) is .Err(_)
+}

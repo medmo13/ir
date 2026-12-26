@@ -91,6 +91,11 @@ pub extern service IrVfsSys {
         py_dir_name: [u8],
         cfg_bytes: [u8],
     ) -> i32 = "ir_vfs_scaffold_venv_s";
+    fn ir_vfs_read_file_s(
+        path: [u8],
+        mut dst: [u8],
+        mut out_len: u64,
+    ) -> i32 = "ir_vfs_read_file_s";
 }
 
 pub fn vfs_invoked_as_irx() -> bool needs { IrVfsSys } {
@@ -223,13 +228,20 @@ pub fn vfs_batch_link_packed(
     IrVfsSys.ir_vfs_batch_link(packed, count, pref, mut out_status)
 }
 
-pub fn vfs_scaffold_venv_native(
-    venv_dir: str,
-    real_exe: str,
-    py_dir_name: str,
-    cfg_txt: str,
-) -> i32 needs { IrVfsSys } {
-    IrVfsSys.ir_vfs_scaffold_venv_s(venv_dir, real_exe, py_dir_name, cfg_txt)
+pub struct VenvScaffoldReq {
+    pub venv_dir: str
+    pub real_exe: str
+    pub py_dir_name: str
+    pub cfg_txt: str
+}
+
+pub fn vfs_scaffold_venv_native(req: VenvScaffoldReq) -> i32 needs { IrVfsSys } {
+    IrVfsSys.ir_vfs_scaffold_venv_s(req.venv_dir, req.real_exe, req.py_dir_name, req.cfg_txt)
+}
+
+/// Reads `path` into reusable `scratch` buffer (`0` on success with `*out_len`, `-27` if larger than `scratch`, `< 0` negated errno).
+pub fn vfs_read_file_into(path: str, mut scratch: [u8], mut out_len: u64) -> i32 needs { IrVfsSys } {
+    IrVfsSys.ir_vfs_read_file_s(path, mut scratch, mut out_len)
 }
 
 /// Computes SHA-256 via audited OS crypto (`libcrypto.so.3` lazy `dlopen` / `CommonCrypto` / `BCrypt`).

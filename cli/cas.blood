@@ -3,6 +3,7 @@
 namespace ir
 
 pub const IRWL_MAGIC: [u8; 8] = [0x49u8, 0x52, 0x57, 0x4c, 0x30, 0x31, 0x00, 0x00]
+pub const IRWM_MAGIC: [u8; 8] = [0x49u8, 0x52, 0x57, 0x4d, 0x30, 0x31, 0x00, 0x00]
 
 @derive(Eq, Show, Copy)
 pub struct CasConfig {
@@ -135,6 +136,21 @@ pub fn cas_irpack_path(cas_root: str, key_hex: str) -> str {
     out.push_byte(47u8)
     out.push_str(key_hex)
     out.push_str(".irpack")
+    out.to_str() ?? ""
+}
+
+pub fn cas_irpack_meta_path(cas_root: str, key_hex: str) -> str {
+    let prefix = key_hex[0..2]
+    let out = std.bytes.Bytes.with_capacity(cas_root.len() + 96u64)
+    out.push_str(cas_root)
+    if !cas_root.is_empty() && !cas_root.ends_with("/") {
+        out.push_byte(47u8)
+    }
+    out.push_str("cas/v1/irpacks/")
+    out.push_str(prefix)
+    out.push_byte(47u8)
+    out.push_str(key_hex)
+    out.push_str(".irwm")
     out.to_str() ?? ""
 }
 
@@ -523,4 +539,115 @@ pub fn decode_wheel_manifest(data: [u8]) -> WheelManifest fails { CasError } {
         top_level
         files
     }
+}
+
+pub struct IrPackWarmMeta {
+    pub verified_record: bool
+    pub files_total: u64
+    pub py_files: u64
+    pub hybrid_files: Vec<WheelFileRecord>
+    pub scripts: Vec<(str, str, str)>
+    pub gen_files: Vec<str>
+}
+
+pub fn encode_irpack_warm_meta(m: IrPackWarmMeta) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + m.hybrid_files.len() * 64u64 + m.gen_files.len() * 32u64)
+    out.push_bytes(IRWM_MAGIC)
+    out.push_byte(if m.verified_record { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(m.hybrid_files.len().to_u32())
+    out.push_u64_le(m.files_total)
+    out.push_u64_le(m.py_files)
+    out.push_u32_le(m.scripts.len().to_u32())
+    out.push_u32_le(m.gen_files.len().to_u32())
+    for f in m.hybrid_files {
+        out.push_u32_le(f.relpath.len().to_u32())
+        out.push_u64_le(f.size)
+        out.push_byte(if f.is_exec { 1u8 } else { 0u8 })
+        out.push_bytes(f.blake3)
+        out.push_str(f.relpath)
+    }
+    for (sn, mn, fn_n) in m.scripts {
+        out.push_u32_le(sn.len().to_u32())
+        out.push_u32_le(mn.len().to_u32())
+        out.push_u32_le(fn_n.len().to_u32())
+        out.push_str(sn)
+        out.push_str(mn)
+        out.push_str(fn_n)
+    }
+    for gf in m.gen_files {
+        out.push_u32_le(gf.len().to_u32())
+        out.push_str(gf)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_irpack_warm_meta(data: [u8]) -> IrPackWarmMeta fails { CasError } {
+    if data.len() < 36u64 { fail CasError.BadManifest }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if data[i] != IRWM_MAGIC[i] { fail CasError.BadManifest }
+        i += 1u64
+    }
+    let verified_record = data[8u64] != 0u8
+    let hyb_cnt = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let files_total = std.bytes.load_u64_le(data, 16u64)
+    let py_files = std.bytes.load_u64_le(data, 24u64)
+    let scr_cnt = std.bytes.load_u32_le(data, 32u64).to_u64()
+    let gf_cnt = std.bytes.load_u32_le(data, 36u64).to_u64()
+    let pos: u64 = 40u64
+
+    let hybrid_files: Vec<WheelFileRecord> = Vec.with_capacity(hyb_cnt)
+    i = 0u64
+    while i < hyb_cnt {
+        if pos + 45u64 > data.len() { fail CasError.BadManifest }
+        let rp_len = std.bytes.load_u32_le(data, pos).to_u64()
+        let size = std.bytes.load_u64_le(data, pos + 4u64)
+        let is_exec = data[pos + 12u64] != 0u8
+        let b3: [u8; 32] = [0u8; 32]
+        let bi: u64 = 0u64
+        while bi < 32u64 {
+            b3[bi] = data[pos + 13u64 + bi]
+            bi += 1u64
+        }
+        pos += 45u64
+        let relpath = read_utf8_seg(data, pos, rp_len)?
+        pos += rp_len
+        hybrid_files.push(WheelFileRecord { relpath, blake3: b3, size, is_exec })
+        i += 1u64
+    }
+
+    let scripts: Vec<(str, str, str)> = Vec.with_capacity(scr_cnt)
+    i = 0u64
+    while i < scr_cnt {
+        if pos + 12u64 > data.len() { fail CasError.BadManifest }
+        let l1 = std.bytes.load_u32_le(data, pos).to_u64()
+        let l2 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        let l3 = std.bytes.load_u32_le(data, pos + 8u64).to_u64()
+        pos += 12u64
+        let sn = read_utf8_seg(data, pos, l1)?
+        pos += l1
+        let mn = read_utf8_seg(data, pos, l2)?
+        pos += l2
+        let fn_n = read_utf8_seg(data, pos, l3)?
+        pos += l3
+        scripts.push((sn, mn, fn_n))
+        i += 1u64
+    }
+
+    let gen_files: Vec<str> = Vec.with_capacity(gf_cnt)
+    i = 0u64
+    while i < gf_cnt {
+        if pos + 4u64 > data.len() { fail CasError.BadManifest }
+        let gl = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        let gf = read_utf8_seg(data, pos, gl)?
+        pos += gl
+        gen_files.push(gf)
+        i += 1u64
+    }
+    if pos != data.len() { fail CasError.BadManifest }
+    IrPackWarmMeta { verified_record, files_total, py_files, hybrid_files, scripts, gen_files }
 }

@@ -568,3 +568,65 @@ int32_t ir_vfs_scaffold_venv_s(
 #endif
 }
 
+// Reads an entire regular file into `dst` (up to `dst_cap` bytes) with zero mmap/munmap TLB flushes.
+// Returns 0 on success (`*out_len` set), -27 (EFBIG) if file > `dst_cap`, or negative errno.
+int32_t ir_vfs_read_file_s(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    uint64_t *out_len
+) {
+    char buf[4096];
+    int rc = ir_copy_cpath(path, path_len, buf);
+    if (rc != 0) return rc;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(buf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -(int32_t)GetLastError();
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); return -5; }
+    if ((uint64_t)sz.QuadPart > (uint64_t)dst_cap) { CloseHandle(h); return -27; }
+    size_t need = (size_t)sz.QuadPart;
+    size_t off = 0;
+    while (off < need) {
+        DWORD chunk = (DWORD)((need - off) > 0x40000000u ? 0x40000000u : (need - off));
+        DWORD got = 0;
+        if (!ReadFile(h, dst + off, chunk, &got, NULL)) { CloseHandle(h); return -5; }
+        if (got == 0) break;
+        off += (size_t)got;
+    }
+    CloseHandle(h);
+    *out_len = (uint64_t)off;
+    return 0;
+#else
+    int fd = open(buf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t total = 0;
+    while (total < dst_cap) {
+        ssize_t n = read(fd, dst + total, dst_cap - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            *out_len = (uint64_t)total;
+            return 0;
+        }
+        total += (size_t)n;
+    }
+    uint8_t extra = 0;
+    ssize_t n2;
+    do {
+        n2 = read(fd, &extra, 1);
+    } while (n2 < 0 && errno == EINTR);
+    close(fd);
+    if (n2 > 0) return -27;
+    if (n2 < 0) return -errno;
+    *out_len = (uint64_t)total;
+    return 0;
+#endif
+}
+

@@ -135,7 +135,12 @@ pub fn create_venv_fast(
 
     if std.sys.allows_native_watch() {
         let py_dir_name = "python${info.major}.${info.minor}"
-        let rc = vfs_scaffold_venv_native(venv_dir, info.real_exe, py_dir_name, cfg_txt)
+        let rc = vfs_scaffold_venv_native(VenvScaffoldReq {
+            venv_dir: venv_dir.clone()
+            real_exe: info.real_exe.clone()
+            py_dir_name
+            cfg_txt: cfg_txt.clone()
+        })
         if rc == 0i32 {
             // If abiflags is non-empty (e.g. free-threaded `python3.14t`), ensure its site-packages exists too.
             if !info.abiflags.is_empty() {

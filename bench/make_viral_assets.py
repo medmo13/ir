@@ -200,25 +200,6 @@ def build_flir_card(d: dict, p2: dict) -> None:
     f_hud = font(FONT_MONO_BOLD, 17 * S)
     f_hud_dim = font(FONT_MONO, 16 * S)
 
-    draw.ellipse([36 * S, 24 * S, 50 * S, 38 * S], fill=IR_RED)
-    draw.text((60 * S, 20 * S), "REC  FLIR  ·  IR-0.0.15  ·  8-14 um LWIR  ·  EMISSIVITY 0.95", font=f_hud, fill=TEXT)
-    hud_r = "LINUX x86-64 EXT4  ·  PY 3.14.4  ·  BLOOD 0.0.22"
-    hrb = draw.textbbox((0, 0), hud_r, font=f_hud_dim)
-    draw.text((W - 36 * S - (hrb[2] - hrb[0]), 21 * S), hud_r, font=f_hud_dim, fill=IR_EMBER)
-
-    # Title block
-    f_eye = font(FONT_MONO_BOLD, 18 * S)
-    f_title = font(FONT_DISPLAY, 46 * S)
-    f_sub = font(FONT_REGULAR, 21 * S)
-    draw.text((54 * S, 86 * S), "THERMAL BENCHMARK  ·  29 WHEELS / 966 PYTHON FILES (+ .pyc)", font=f_eye, fill=IR_YELLOW)
-    draw.text((54 * S, 116 * S), "Measured Heat Signature: pip vs uv vs ir", font=f_title, fill=TEXT)
-    draw.text(
-        (54 * S, 172 * S),
-        "Intensity mapped linearly to warm-install wall time (345.4 ms = white-hot · 7.9 ms = stone-cold indigo)",
-        font=f_sub,
-        fill=MUTED,
-    )
-
     # Values from JSON
     inst = d["install_29w_966py_ms"]
     pip_ms = inst["pip"]
@@ -234,6 +215,25 @@ def build_flir_card(d: dict, p2: dict) -> None:
     tot_std = sc_std["openat"] + sc_std["newfstatat"]
     tot_ir = sc_ir["openat"] + sc_ir["newfstatat"]
 
+    draw.ellipse([36 * S, 24 * S, 50 * S, 38 * S], fill=IR_RED)
+    draw.text((60 * S, 20 * S), "REC  FLIR  ·  IR-0.0.16  ·  8-14 um LWIR  ·  EMISSIVITY 0.95", font=f_hud, fill=TEXT)
+    hud_r = "LINUX x86-64 EXT4  ·  PY 3.14.4  ·  BLOOD 0.0.22"
+    hrb = draw.textbbox((0, 0), hud_r, font=f_hud_dim)
+    draw.text((W - 36 * S - (hrb[2] - hrb[0]), 21 * S), hud_r, font=f_hud_dim, fill=IR_EMBER)
+
+    # Title block
+    f_eye = font(FONT_MONO_BOLD, 18 * S)
+    f_title = font(FONT_DISPLAY, 46 * S)
+    f_sub = font(FONT_REGULAR, 21 * S)
+    draw.text((54 * S, 86 * S), "THERMAL BENCHMARK  ·  29 WHEELS / 966 PYTHON FILES (+ .pyc)", font=f_eye, fill=IR_YELLOW)
+    draw.text((54 * S, 116 * S), "Measured Heat Signature: pip vs uv vs ir", font=f_title, fill=TEXT)
+    draw.text(
+        (54 * S, 172 * S),
+        f"Intensity mapped linearly to warm-install wall time ({pip_ms:.1f} ms = white-hot · {ir_ms:.2f} ms = stone-cold indigo)",
+        font=f_sub,
+        fill=MUTED,
+    )
+
     # Three thermal subject cards
     subjects = [
         {
@@ -245,7 +245,7 @@ def build_flir_card(d: dict, p2: dict) -> None:
             "heat": 1.00,
             "spread": 0.44,
             "seed": 11,
-            "spot": "SP1  345.4 ms",
+            "spot": f"SP1  {pip_ms:.1f} ms",
             "spot_col": (30, 22, 24),
             "spot_pill_col": (255, 250, 220),
             "lines": [
@@ -263,31 +263,31 @@ def build_flir_card(d: dict, p2: dict) -> None:
             "heat": 0.72,
             "spread": 0.37,
             "seed": 23,
-            "spot": "SP2  130.5 ms",
+            "spot": f"SP2  {uv_ms:.1f} ms",
             "spot_col": (34, 20, 18),
             "spot_pill_col": (255, 224, 150),
             "lines": [
                 f"Binary size: {bin_uv:.1f} MiB",
                 f"Lock check: {lk['uv_check_ms']:.1f} ms (1.25 MB TOML)",
-                f"2.6× faster than pip (with .pyc)",
+                f"{pip_ms/uv_ms:.1f}× faster than pip (with .pyc)",
             ],
         },
         {
             "name": "ir (Infrarouge)",
-            "temp": f"{ir_ms:.1f} ms",
+            "temp": f"{ir_ms:.2f} ms",
             "status": "STONE-COLD",
             "badge_col": (196, 181, 253),
             "badge_bg": (38, 22, 74),
-            "heat": 0.25,
-            "spread": 0.30,
+            "heat": 0.23,
+            "spread": 0.29,
             "seed": 37,
-            "spot": "SP3   7.9 ms",
+            "spot": f"SP3  {ir_ms:.2f} ms",
             "spot_col": (216, 204, 255),
             "spot_pill_col": (216, 204, 255),
             "lines": [
                 f"Binary: {bin_ir:.2f} MiB ({bin_uv/bin_ir:.1f}× smaller)",
                 f"Syscalls: {tot_ir} ({tot_std/tot_ir:.1f}× fewer) · {lk['ir_check_ms']:.2f} ms lock",
-                f"hardlink {ir_hl:.1f} ms · undo {undo_ms:.2f} ms",
+                f"hardlink {ir_hl:.2f} ms · undo {undo_ms:.2f} ms",
             ],
         },
     ]
@@ -346,7 +346,7 @@ def build_flir_card(d: dict, p2: dict) -> None:
             draw.text((x0 + 266 * S, y0 + 354 * S), tag, font=font(FONT_MONO_BOLD, 18 * S), fill=IR_AMBER)
         elif i == 2:
             tag = f"{uv_ms/ir_ms:.1f}× vs uv"
-            draw.text((x0 + 236 * S, y0 + 354 * S), tag, font=font(FONT_MONO_BOLD, 19 * S), fill=TEAL)
+            draw.text((x0 + 266 * S, y0 + 354 * S), tag, font=font(FONT_MONO_BOLD, 19 * S), fill=TEAL)
 
         # Separator + 3 forensic lines
         draw.line([(x0 + 22 * S, y0 + 400 * S), (x1 - 22 * S, y0 + 400 * S)], fill=(44, 38, 68), width=2)
@@ -366,8 +366,8 @@ def build_flir_card(d: dict, p2: dict) -> None:
 
     # Scale labels (left of or centered above/below bar)
     f_sc = font(FONT_MONO_BOLD, 14 * S)
-    draw.text((sx0 - 10 * S, y_top - 4 * S), "345 ms", font=f_sc, fill=(255, 250, 220))
-    draw.text((sx0 - 2 * S, y_top + ph - 10 * S), "7.9 ms", font=f_sc, fill=(196, 181, 253))
+    draw.text((sx0 - 10 * S, y_top - 4 * S), f"{pip_ms:.0f} ms", font=f_sc, fill=(255, 250, 220))
+    draw.text((sx0 - 4 * S, y_top + ph - 10 * S), f"{ir_ms:.2f} ms", font=f_sc, fill=(196, 181, 253))
     # Tick marks for uv and ir
     uv_y = sy0 + int((1.0 - uv_ms / pip_ms) * bar_h)
     ir_y = sy0 + int((1.0 - ir_ms / pip_ms) * bar_h)
@@ -847,12 +847,6 @@ def main() -> None:
 
     build_flir_card(d, p2)
     print("wrote", ASSETS / "flir_thermal_card.png")
-    build_stunt_v2(d, p2)
-    print("wrote", ASSETS / "ir_stunt_v2.mp4")
-    print("wrote", ASSETS / "ir_stunt_v2.gif")
-    build_autopsy_v2(d, p2)
-    print("wrote", ASSETS / "ir_autopsy_v2.mp4")
-    print("wrote", ASSETS / "ir_autopsy_v2.gif")
 
 
 if __name__ == "__main__":

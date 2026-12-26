@@ -460,7 +460,7 @@ def main() -> None:
             elif t < 2.333:
                 flash = Image.new("RGB", (W, H), (225, 29, 64))
                 fd = ImageDraw.Draw(flash)
-                msg = f"DONE  ·  {ir_pk:.1f} ms"
+                msg = f"DONE  ·  {ir_pk:.2f} ms"
                 mb = fd.textbbox((0, 0), msg, font=f_huge)
                 fd.text(((W - (mb[2] - mb[0])) // 2, H // 2 - 74), msg, font=f_huge, fill=(255, 255, 255))
                 sub = "29 wheels  ·  966 .py files  ·  + PEP 552 .pyc"
@@ -472,11 +472,11 @@ def main() -> None:
             # S3 Rewind + Steady Read (2.33 -> 5.60 s)
             elif t < 5.60:
                 lt = t - 2.333
-                dr.text((wx0 + 48, wy0 + 132), "<<  REWINDING TO 13× SLOW MOTION  <<", font=font(FONT_MONO_BOLD, 27), fill=IR_YELLOW)
+                dr.text((wx0 + 48, wy0 + 132), f"<<  REWINDING TO {1000.0/ms_per_sec:.0f}× SLOW MOTION  <<", font=font(FONT_MONO_BOLD, 27), fill=IR_YELLOW)
                 dr.text((wx0 + 48, wy0 + 196), "You blinked.", font=f_big, fill=TEXT)
                 dr.text(
                     (wx0 + 48, wy0 + 272),
-                    f"That crimson flash really was {ir_pk:.1f} ms — {uv_ms/ir_pk:.1f}× faster than uv.",
+                    f"That crimson flash really was {ir_pk:.2f} ms — {uv_ms/ir_pk:.1f}× faster than uv.",
                     font=font(FONT_REGULAR, 25),
                     fill=MUTED,
                 )

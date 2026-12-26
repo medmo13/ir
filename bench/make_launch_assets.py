@@ -193,9 +193,16 @@ def build_banner(d: dict, p2: dict) -> None:
     f_pval = font(FONT_MONO_BOLD, 21 * S)
     f_plbl = font(FONT_MEDIUM, 18 * S)
 
+    inst = d["install_29w_966py_ms"]
+    lk = d["lock_check"]
+    bin_mb = d["binary_bytes"]["ir"] / (1024 * 1024)
+    uv_sp = inst["uv_compile_bytecode"] / inst["ir_irpack_merged"]
+    openat_sp = p2["cold_import_966mods"]["std_venv"]["syscalls"]["openat"] / p2["cold_import_966mods"]["irpack_merged"]["syscalls"]["openat"]
+    undo_ms = d["differentiators"]["ir_undo_us"] / 1000.0
+
     lx = 92 * S
     # Eyebrow chip
-    eye_txt = "BLOOD v0.0.22  ·  LINUX x86-64  ·  v0.0.15"
+    eye_txt = "BLOOD v0.0.22  ·  LINUX x86-64  ·  v0.0.16"
     eb = draw.textbbox((0, 0), eye_txt, font=f_eye)
     draw.rounded_rectangle(
         [lx, 54 * S, lx + (eb[2] - eb[0]) + 56 * S, 96 * S],
@@ -224,7 +231,7 @@ def build_banner(d: dict, p2: dict) -> None:
     # Subtitle
     draw.text(
         (lx, 284 * S),
-        "A 2.89 MiB Python package & environment manager written in Blood.",
+        f"A {bin_mb:.2f} MiB Python package & environment manager written in Blood.",
         font=f_sub,
         fill=MUTED,
     )
@@ -240,13 +247,6 @@ def build_banner(d: dict, p2: dict) -> None:
     draw.text((int(W * 0.88), int(H * 0.635)), "IR  1500 nm", font=f_spec, fill=IR_EMBER)
 
     # Bottom row: 5 measured badges
-    inst = d["install_29w_966py_ms"]
-    lk = d["lock_check"]
-    bin_mb = d["binary_bytes"]["ir"] / (1024 * 1024)
-    uv_sp = inst["uv_compile_bytecode"] / inst["ir_irpack_merged"]
-    openat_sp = p2["cold_import_966mods"]["std_venv"]["syscalls"]["openat"] / p2["cold_import_966mods"]["irpack_merged"]["syscalls"]["openat"]
-    undo_ms = d["differentiators"]["ir_undo_us"] / 1000.0
-
     badges = [
         (f"{bin_mb:.2f} MiB", "binary", UV_VIOLET),
         (f"{uv_sp:.1f}×", "vs uv install", IR_RED),
@@ -299,7 +299,7 @@ def build_x_card(d: dict, p2: dict) -> None:
     )
 
     # Top-right tag
-    tag_txt = "v0.0.15  ·  Blood 0.0.22"
+    tag_txt = "v0.0.16  ·  Blood 0.0.22"
     tb = draw.textbbox((0, 0), tag_txt, font=f_eye)
     tx1 = W - 76 * S
     tx0 = tx1 - (tb[2] - tb[0]) - 36 * S
@@ -503,11 +503,11 @@ def build_demo_video_and_gif(d: dict, p2: dict) -> None:
         if t < 3.0:
             y = win_y0 + 82
             dr.text((win_x0 + 44, y), "uv is ultraviolet.  ir is infrarouge.", font=font(FONT_DISPLAY, 38), fill=TEXT)
-            dr.text((win_x0 + 44, y + 58), "A 2.89 MiB Python package & environment manager written in Blood.", font=font(FONT_REGULAR, 22), fill=MUTED)
+            dr.text((win_x0 + 44, y + 58), f"A {bin_mb:.2f} MiB Python package & environment manager written in Blood.", font=font(FONT_REGULAR, 22), fill=MUTED)
 
             cmds = [
-                (0.45, "$ ./ir --version", f"ir 0.0.15 (Infrarouge — Blood 0.0.22)", IR_EMBER),
-                (1.15, "$ ls -lh ./ir  # vs uv 57.4 MiB", f"2.89 MiB  ({uv_mb/bin_mb:.1f}× smaller than uv)", UV_VIOLET),
+                (0.45, "$ ./ir --version", "ir 0.0.16 (Infrarouge — Blood 0.0.22)", IR_EMBER),
+                (1.15, "$ ls -lh ./ir  # vs uv 57.4 MiB", f"{bin_mb:.2f} MiB  ({uv_mb/bin_mb:.1f}× smaller than uv)", UV_VIOLET),
                 (1.85, "$ ldd ./ir", "libc.so.6 only  (libcurl / libcrypto / libzstd dlopen'd lazily)", TEAL),
             ]
             cy = y + 132

@@ -630,3 +630,146 @@ int32_t ir_vfs_read_file_s(
 #endif
 }
 
+#ifndef _WIN32
+static int ir_mkdirat_p_fast(int dfd, char *rel) {
+    size_t n = strlen(rel);
+    while (n > 0 && rel[n - 1] == '/') {
+        rel[--n] = '\0';
+    }
+    if (n == 0) return 0;
+    if (mkdirat(dfd, rel, 0755) == 0 || errno == EEXIST) return 0;
+    if (errno != ENOENT) return -errno;
+    char *slash = strrchr(rel, '/');
+    if (!slash || slash == rel) return -ENOENT;
+    *slash = '\0';
+    int rc = ir_mkdirat_p_fast(dfd, rel);
+    *slash = '/';
+    if (rc != 0) return rc;
+    if (mkdirat(dfd, rel, 0755) == 0 || errno == EEXIST) return 0;
+    return -errno;
+}
+
+static int ir_clone_or_linkat(int cas_dfd, const char *rel_src, int sp_dfd, const char *rel_dst, int32_t prefer_reflink) {
+    if (prefer_reflink != 0) {
+#ifndef __APPLE__
+        int sfd = openat(cas_dfd, rel_src, O_RDONLY | O_CLOEXEC);
+        if (sfd >= 0) {
+            int dfd = openat(sp_dfd, rel_dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (dfd >= 0) {
+                int rc = ioctl(dfd, FICLONE, sfd);
+                close(dfd);
+                close(sfd);
+                if (rc == 0) return 1;
+                unlinkat(sp_dfd, rel_dst, 0);
+            } else {
+                int e = errno;
+                close(sfd);
+                if (e == EEXIST) return -17;
+            }
+        }
+#endif
+    }
+    if (linkat(cas_dfd, rel_src, sp_dfd, rel_dst, 0) == 0) return 0;
+    return -errno;
+}
+#endif
+
+// Single-crossing dfd-relative batch mkdirat + linkat engine.
+// Opens `cas_root` and `sp_dir` ONCE, creates `dir_count` relative subdirs under `sp_dfd`,
+// and links `pair_count` `(rel_src\0rel_dst\0)` pairs via `linkat(cas_dfd, ..., sp_dfd, ...)`.
+int32_t ir_vfs_batch_deploy_at(
+    const uint8_t *cas_root,
+    size_t cas_len,
+    const uint8_t *sp_dir,
+    size_t sp_len,
+    const uint8_t *rel_dirs,
+    size_t dirs_len,
+    uint32_t dir_count,
+    const uint8_t *rel_pairs,
+    size_t pairs_len,
+    uint32_t pair_count,
+    int32_t prefer_reflink,
+    uint8_t *out_status,
+    size_t out_len
+) {
+#ifdef _WIN32
+    (void)cas_root; (void)cas_len; (void)sp_dir; (void)sp_len;
+    (void)rel_dirs; (void)dirs_len; (void)dir_count;
+    (void)rel_pairs; (void)pairs_len; (void)pair_count;
+    (void)prefer_reflink; (void)out_status; (void)out_len;
+    return -38;
+#else
+    if (out_len < (size_t)pair_count) return -22;
+    char cbuf[4096];
+    char sbuf[4096];
+    if (ir_copy_cpath(cas_root, cas_len, cbuf) != 0) return -22;
+    if (ir_copy_cpath(sp_dir, sp_len, sbuf) != 0) return -22;
+
+    int cas_dfd = open(cbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cas_dfd < 0) return -errno;
+    int sp_dfd = open(sbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sp_dfd < 0) {
+        int e = errno;
+        close(cas_dfd);
+        return -e;
+    }
+
+    size_t dpos = 0;
+    char rel_buf[4096];
+    for (uint32_t i = 0; i < dir_count; i++) {
+        if (dpos >= dirs_len) { close(sp_dfd); close(cas_dfd); return -22; }
+        const uint8_t *nul = (const uint8_t *)memchr(rel_dirs + dpos, '\0', dirs_len - dpos);
+        if (!nul) { close(sp_dfd); close(cas_dfd); return -22; }
+        size_t len = (size_t)(nul - (rel_dirs + dpos));
+        if (len > 0 && len < sizeof(rel_buf)) {
+            memcpy(rel_buf, rel_dirs + dpos, len);
+            rel_buf[len] = '\0';
+            int mrc = ir_mkdirat_p_fast(sp_dfd, rel_buf);
+            if (mrc != 0) {
+                close(sp_dfd);
+                close(cas_dfd);
+                return mrc;
+            }
+        }
+        dpos += len + 1;
+    }
+
+    size_t ppos = 0;
+    int32_t failures = 0;
+    for (uint32_t i = 0; i < pair_count; i++) {
+        if (ppos >= pairs_len) { close(sp_dfd); close(cas_dfd); return -22; }
+        const uint8_t *s_nul = (const uint8_t *)memchr(rel_pairs + ppos, '\0', pairs_len - ppos);
+        if (!s_nul) { close(sp_dfd); close(cas_dfd); return -22; }
+        const char *rsrc = (const char *)(rel_pairs + ppos);
+        size_t slen = (size_t)(s_nul - (rel_pairs + ppos));
+        ppos += slen + 1;
+
+        if (ppos >= pairs_len) { close(sp_dfd); close(cas_dfd); return -22; }
+        const uint8_t *d_nul = (const uint8_t *)memchr(rel_pairs + ppos, '\0', pairs_len - ppos);
+        if (!d_nul) { close(sp_dfd); close(cas_dfd); return -22; }
+        const char *rdst = (const char *)(rel_pairs + ppos);
+        size_t dlen = (size_t)(d_nul - (rel_pairs + ppos));
+        ppos += dlen + 1;
+
+        if (slen == 0 || dlen == 0) {
+            out_status[i] = 22;
+            failures++;
+            continue;
+        }
+        int rc = ir_clone_or_linkat(cas_dfd, rsrc, sp_dfd, rdst, prefer_reflink);
+        if (rc == 0 || rc == 1) {
+            out_status[i] = 0;
+        } else {
+            int e = -rc;
+            if (e <= 0 || e > 254) e = 255;
+            out_status[i] = (uint8_t)e;
+            failures++;
+        }
+    }
+
+    close(sp_dfd);
+    close(cas_dfd);
+    return failures;
+#endif
+}
+

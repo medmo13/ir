@@ -112,9 +112,7 @@ priv fn last_slash_pos(s: str) -> Option<u64> {
     .None
 }
 
-priv fn push_pyc_dest_into(sp_dir: str, py_relpath: str, cache_tag: str, mut out: std.bytes.Bytes) {
-    out.push_str(sp_dir)
-    if !sp_dir.ends_with("/") { out.push_byte(47u8) }
+priv fn push_pyc_rel_dest_into(py_relpath: str, cache_tag: str, mut out: std.bytes.Bytes) {
     let base_len = py_relpath.len() - 3u64
     if last_slash_pos(py_relpath) is .Some(sl) {
         out.push_str(py_relpath[0..sl + 1u64])
@@ -150,7 +148,7 @@ priv fn stage_rel_subdir(
     is_pycache: bool,
     mut seen_rel: Set<(u64, u64)>,
     mut seen_dirs: Set<str>,
-    mut dir_buf: std.bytes.Bytes,
+    mut rel_dir_buf: std.bytes.Bytes,
     mut dir_cnt: u32,
 ) {
     let key = hash_prefix128(rp, rel_len)
@@ -161,15 +159,21 @@ priv fn stage_rel_subdir(
     if !sp_dir.ends_with("/") { b.push_byte(47u8) }
     if rel_len > 0u64 {
         b.push_str(rp[0..rel_len])
-        if is_pycache { b.push_str("/__pycache__") }
+        rel_dir_buf.push_str(rp[0..rel_len])
+        if is_pycache {
+            b.push_str("/__pycache__")
+            rel_dir_buf.push_str("/__pycache__")
+        }
+        rel_dir_buf.push_byte(0u8)
+        dir_cnt += 1u32
     } else if is_pycache {
         b.push_str("__pycache__")
+        rel_dir_buf.push_str("__pycache__")
+        rel_dir_buf.push_byte(0u8)
+        dir_cnt += 1u32
     }
     let full = b.to_str() ?? ""
     if !full.is_empty() && !seen_dirs.contains(full) {
-        dir_buf.push_str(full)
-        dir_buf.push_byte(0u8)
-        dir_cnt += 1u32
         let _ = seen_dirs.insert(full)
     }
 }
@@ -600,9 +604,9 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
 
                     let use_batch = std.sys.allows_native_watch() && cas_cfg.max_links_cap >= 60_000u64
                     let seen_rel: Set<(u64, u64)> = Set.new()
-                    let dir_buf = std.bytes.Bytes.with_capacity(2048u64)
+                    let dir_buf = std.bytes.Bytes.with_capacity(1024u64)
                     let dir_cnt: u32 = 0u32
-                    let pair_buf = std.bytes.Bytes.with_capacity(wm.hybrid_files.len() * 192u64)
+                    let pair_buf = std.bytes.Bytes.with_capacity(wm.hybrid_files.len() * 112u64)
                     let hi: u64 = 0u64
                     while hi < wm.hybrid_files.len() {
                         let hf = wm.hybrid_files[hi]
@@ -611,10 +615,8 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                             if last_slash_pos(rp) is .Some(sl) {
                                 stage_rel_subdir(sp_dir, rp, sl, false, mut seen_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
                             }
-                            push_cas_blob_path0_into(opts.cache_dir, hf.blake3, mut pair_buf)
+                            push_cas_blob_rel0_into(hf.blake3, mut pair_buf)
                             pair_buf.push_byte(0u8)
-                            pair_buf.push_str(sp_dir)
-                            if !sp_dir.ends_with("/") { pair_buf.push_byte(47u8) }
                             pair_buf.push_str(rp)
                             pair_buf.push_byte(0u8)
                         } else {
@@ -627,15 +629,15 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                         hi += 1u64
                     }
                     if use_batch && wm.hybrid_files.len() > 0u64 {
-                        let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
-                        if mrc != 0i32 {
-                            fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
-                        }
                         let cnt = wm.hybrid_files.len()
                         let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
-                        let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
+                        let fails = vfs_batch_deploy_at(
+                            BatchDeployAtReq { cas_root: opts.cache_dir.clone(), sp_dir: sp_dir.clone() },
+                            dir_buf.view_of(), dir_cnt, pair_buf.view_of(), cnt.to_u32(),
+                            cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt),
+                        )
                         if fails < 0i32 {
-                            fail CasError.Io { msg: "batch link failed (rc=${fails})" }
+                            fail CasError.Io { msg: "batch deploy_at failed (rc=${fails})" }
                         }
                         if fails > 0i32 {
                             let ki: u64 = 0u64
@@ -865,10 +867,8 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                     if last_slash_pos(rp) is .Some(sl) {
                         stage_rel_subdir(sp_dir, rp, sl, false, mut seen_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
                     }
-                    push_cas_blob_path0_into(opts.cache_dir, f.blake3, mut pair_buf)
+                    push_cas_blob_rel0_into(f.blake3, mut pair_buf)
                     pair_buf.push_byte(0u8)
-                    pair_buf.push_str(sp_dir)
-                    if !sp_dir.ends_with("/") { pair_buf.push_byte(47u8) }
                     pair_buf.push_str(rp)
                     pair_buf.push_byte(0u8)
                     refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: false, pyc_key: [0u8; 32] })
@@ -886,15 +886,15 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
             mi += 1u64
         }
         if use_batch && refs.len() > 0u64 {
-            let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
-            if mrc != 0i32 {
-                fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
-            }
             let cnt = refs.len()
             let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
-            let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
+            let fails = vfs_batch_deploy_at(
+                BatchDeployAtReq { cas_root: opts.cache_dir.clone(), sp_dir: sp_dir.clone() },
+                dir_buf.view_of(), dir_cnt, pair_buf.view_of(), cnt.to_u32(),
+                cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt),
+            )
             if fails < 0i32 {
-                fail CasError.Io { msg: "batch link failed (rc=${fails})" }
+                fail CasError.Io { msg: "batch deploy_at failed (rc=${fails})" }
             }
             if fails > 0i32 {
                 let ki: u64 = 0u64
@@ -967,9 +967,9 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
             let cap_items = if opts.compile_bytecode { files_total * 2u64 } else { files_total }
             let seen_rel: Set<(u64, u64)> = Set.new()
             let seen_pyc_rel: Set<(u64, u64)> = Set.new()
-            let dir_buf = std.bytes.Bytes.with_capacity(8192u64)
+            let dir_buf = std.bytes.Bytes.with_capacity(2048u64)
             let dir_cnt: u32 = 0u32
-            let pair_buf = std.bytes.Bytes.with_capacity(cap_items * 192u64)
+            let pair_buf = std.bytes.Bytes.with_capacity(cap_items * 116u64)
             let refs: Vec<BatchLinkRef> = Vec.with_capacity(cap_items)
 
             let mi: u64 = 0u64
@@ -987,10 +987,8 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                     if sl_o is .Some(sl) {
                         stage_rel_subdir(sp_dir, rp, sl, false, mut seen_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
                     }
-                    push_cas_blob_path0_into(opts.cache_dir, f.blake3, mut pair_buf)
+                    push_cas_blob_rel0_into(f.blake3, mut pair_buf)
                     pair_buf.push_byte(0u8)
-                    pair_buf.push_str(sp_dir)
-                    if !sp_dir.ends_with("/") { pair_buf.push_byte(47u8) }
                     pair_buf.push_str(rp)
                     pair_buf.push_byte(0u8)
                     refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: false, pyc_key: [0u8; 32] })
@@ -1002,9 +1000,9 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                             let rel_len = if sl_o is .Some(sl) { sl } else { 0u64 }
                             stage_rel_subdir(sp_dir, rp, rel_len, true, mut seen_pyc_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
                             let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
-                            push_cas_pyc_path_into(opts.cache_dir, pyc_k, mut pair_buf)
+                            push_cas_pyc_rel_into(pyc_k, mut pair_buf)
                             pair_buf.push_byte(0u8)
-                            push_pyc_dest_into(sp_dir, rp, info.cache_tag, mut pair_buf)
+                            push_pyc_rel_dest_into(rp, info.cache_tag, mut pair_buf)
                             pair_buf.push_byte(0u8)
                             refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: true, pyc_key: pyc_k })
                             disk_linked += 1u64
@@ -1017,15 +1015,15 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
             }
 
             if refs.len() > 0u64 {
-                let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
-                if mrc != 0i32 {
-                    fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
-                }
                 let cnt = refs.len()
                 let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
-                let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
+                let fails = vfs_batch_deploy_at(
+                    BatchDeployAtReq { cas_root: opts.cache_dir.clone(), sp_dir: sp_dir.clone() },
+                    dir_buf.view_of(), dir_cnt, pair_buf.view_of(), cnt.to_u32(),
+                    cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt),
+                )
                 if fails < 0i32 {
-                    fail CasError.Io { msg: "batch link failed (rc=${fails})" }
+                    fail CasError.Io { msg: "batch deploy_at failed (rc=${fails})" }
                 }
                 if fails == 0i32 {
                     if opts.compile_bytecode {

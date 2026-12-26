@@ -78,7 +78,6 @@ pub extern service IrVfsSys {
     ) -> i32 = "ir_vfs_clone_or_link_s";
     fn ir_vfs_chmod_s(path: [u8], mode: u32) -> i32 = "ir_vfs_chmod_s";
     fn ir_vfs_mkdir_p_s(path: [u8]) -> i32 = "ir_vfs_mkdir_p_s";
-    fn ir_vfs_batch_mkdirs(packed: [u8], count: u32) -> i32 = "ir_vfs_batch_mkdirs";
     fn ir_vfs_batch_link(
         packed: [u8],
         count: u32,
@@ -96,6 +95,16 @@ pub extern service IrVfsSys {
         mut dst: [u8],
         mut out_len: u64,
     ) -> i32 = "ir_vfs_read_file_s";
+    fn ir_vfs_batch_deploy_at(
+        cas_root: [u8],
+        sp_dir: [u8],
+        rel_dirs: [u8],
+        dir_count: u32,
+        rel_pairs: [u8],
+        pair_count: u32,
+        prefer_reflink: i32,
+        mut out_status: [u8],
+    ) -> i32 = "ir_vfs_batch_deploy_at";
 }
 
 pub fn vfs_invoked_as_irx() -> bool needs { IrVfsSys } {
@@ -212,11 +221,6 @@ pub fn vfs_mkdir_p_fast(dir: str) -> i32 needs { std.sys.Fs, IrVfsSys } {
     IrVfsSys.ir_vfs_mkdir_p_s(dir)
 }
 
-pub fn vfs_batch_mkdirs_packed(packed: [u8], count: u32) -> i32 needs { IrVfsSys } {
-    if count == 0u32 { return 0i32 }
-    IrVfsSys.ir_vfs_batch_mkdirs(packed, count)
-}
-
 pub fn vfs_batch_link_packed(
     packed: [u8],
     count: u32,
@@ -242,6 +246,27 @@ pub fn vfs_scaffold_venv_native(req: VenvScaffoldReq) -> i32 needs { IrVfsSys } 
 /// Reads `path` into reusable `scratch` buffer (`0` on success with `*out_len`, `-27` if larger than `scratch`, `< 0` negated errno).
 pub fn vfs_read_file_into(path: str, mut scratch: [u8], mut out_len: u64) -> i32 needs { IrVfsSys } {
     IrVfsSys.ir_vfs_read_file_s(path, mut scratch, mut out_len)
+}
+
+pub struct BatchDeployAtReq {
+    pub cas_root: str
+    pub sp_dir: str
+}
+
+pub fn vfs_batch_deploy_at(
+    req: BatchDeployAtReq,
+    rel_dirs: [u8],
+    dir_count: u32,
+    rel_pairs: [u8],
+    pair_count: u32,
+    prefer_reflink: bool,
+    mut out_status: [u8],
+) -> i32 needs { IrVfsSys } {
+    if dir_count == 0u32 && pair_count == 0u32 { return 0i32 }
+    let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
+    IrVfsSys.ir_vfs_batch_deploy_at(
+        req.cas_root, req.sp_dir, rel_dirs, dir_count, rel_pairs, pair_count, pref, mut out_status,
+    )
 }
 
 /// Computes SHA-256 via audited OS crypto (`libcrypto.so.3` lazy `dlopen` / `CommonCrypto` / `BCrypt`).

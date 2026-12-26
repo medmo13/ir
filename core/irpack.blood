@@ -3,7 +3,8 @@
 /// Layout (little-endian):
 ///   - Header:     96 B (`"IRPACK01"`, version=1, py_magic, page_shift, flags, slot_cnt, ...)
 ///   - Hash table: `slot_cnt * 24 B` open-addressing slots keyed by `crc32(fullname)` (`0 -> 1`)
-///   - Aux table:  `mod_cnt * 24 B` (`relpath_off`, `relpath_len`, `src_rel_off`, `src_len`, `dist_idx`)
+///   - Aux table:  `mod_cnt * 24 B` (`relpath_off`, `relpath_len`, `src_rel_off`, `src_len`,
+///                 `dist_idx`, `first_child_slot_p1: u16`, `next_sibling_slot_p1: u16`)
 ///   - Strtab:     UTF-8 module names and package-relative paths
 ///   - Code sec:   aligned to `1 << page_shift`, raw marshaled `PyCodeObject` (16 B `.pyc` header stripped)
 ///   - Src sec:    optional UTF-8 `.py` sources for `linecache` / `inspect.getsource()`
@@ -24,10 +25,12 @@ pub const IRPACK_FLAG_OPT1: u32 = 4u32
 pub const IRPACK_FLAG_FREE_THREADED: u32 = 8u32
 pub const IRPACK_FLAG_SHA256_FTR: u32 = 16u32
 pub const IRPACK_FLAG_ENV_MERGED: u32 = 32u32
+pub const IRPACK_FLAG_CHILD_LINKS: u32 = 64u32
 
 pub const IRPACK_MOD_IS_PKG: u16 = 1u16
 pub const IRPACK_MOD_HAS_DISK_DIR: u16 = 2u16
 pub const IRPACK_MOD_HAS_SRC: u16 = 4u16
+pub const IRPACK_MOD_STD_RELPATH: u16 = 8u16
 
 pub const IRPACK_MAGIC: [u8; 8] = [0x49u8, 0x52, 0x50, 0x41, 0x43, 0x4b, 0x30, 0x31]
 pub const IRPACK_END_MAGIC: [u8; 8] = [0x49u8, 0x52, 0x45, 0x4e, 0x44, 0x30, 0x30, 0x31]
@@ -115,25 +118,40 @@ priv fn align_up(v: u64, page_shift: u32) -> u64 {
     (v + mask) & ~mask
 }
 
-priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
+/// Checks in zero allocations whether `relpath` matches `fullname.replace('.', '/') + ('/__init__.py' | '.py')`.
+priv fn is_canonical_relpath(fullname: str, relpath: str, is_pkg: bool) -> bool {
+    let flen = fullname.len()
+    let suffix = if is_pkg { "/__init__.py" } else { ".py" }
+    if relpath.len() != flen + suffix.len() { return false }
     let i: u64 = 0u64
-    while i < a.len() {
-        if a[i] != b[i] { return false }
+    while i < flen {
+        let fb = fullname.byte(i)
+        if fb == 0x2fu8 { return false }
+        let want = if fb == 0x2eu8 { 0x2fu8 } else { fb }
+        if relpath.byte(i) != want { return false }
         i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < suffix.len() {
+        if relpath.byte(flen + j) != suffix.byte(j) { return false }
+        j += 1u64
     }
     true
 }
 
-priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
-    let i: u64 = 0u64
-    while i < count {
-        out.push_byte(0u8)
-        i += 1u64
+priv fn rfind_dot(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 0x2eu8 { return .Some(i) }
     }
+    .None
 }
 
-/// Encodes modules and optional `.dist-info` metadata into a canonical `IRPACK01` v1 byte vector.
+/// Encodes modules and optional `.dist-info` metadata into a canonical `IRPACK01` v1 byte vector
+/// using a single exact-capacity output buffer with zero intermediate section copies.
 pub fn encode_irpack(
     py_magic: u32,
     page_shift: u32,
@@ -152,60 +170,99 @@ pub fn encode_irpack(
     let aux_bytes = mod_cnt * IRPACK_AUX_LEN
     let strtab_off = aux_off + aux_bytes
 
-    let strtab = std.bytes.Bytes.new()
-    let code_sec = std.bytes.Bytes.new()
-    let src_sec = std.bytes.Bytes.new()
-
-    let flags = base_flags
-    if dists.len() > 0u64 {
-        flags = flags | IRPACK_FLAG_HAS_DIST
-    }
+    // Pass 1: validate bounds and compute exact section offsets before allocating once.
+    let strtab_len: u64 = 0u64
+    let code_total: u64 = 0u64
+    let src_total: u64 = 0u64
     let any_src = false
     for m in mods {
-        if m.src_bytes.len() > 0u64 { any_src = true }
-    }
-    if any_src {
-        flags = flags | IRPACK_FLAG_HAS_SRC
+        let fl = m.fullname.len()
+        let rl = m.relpath.len()
+        if fl > 65_535u64 { fail IrPackError.NameTooLong { len: fl } }
+        if rl > 65_535u64 { fail IrPackError.NameTooLong { len: rl } }
+        strtab_len += fl + rl
+        code_total += m.code_bytes.len()
+        let sl = m.src_bytes.len()
+        if sl > 0u64 {
+            any_src = true
+            src_total += sl
+        }
     }
 
-    // Reserve header + hash table + aux table.
-    let out = std.bytes.Bytes.with_capacity(strtab_off + 256u64)
-    push_zeros(mut out, strtab_off)
+    let dist_total: u64 = 0u64
+    if dists.len() > 0u64 {
+        dist_total = 4u64
+        for d in dists {
+            if d.name.len() > 65_535u64 || d.version.len() > 65_535u64 {
+                fail IrPackError.NameTooLong { len: d.name.len() }
+            }
+            dist_total += 16u64 + d.name.len() + d.version.len() + d.metadata.len() + d.entry_points.len() + d.top_level.len()
+        }
+    }
+
+    let flags = base_flags
+    if dists.len() > 0u64 { flags = flags | IRPACK_FLAG_HAS_DIST }
+    if any_src { flags = flags | IRPACK_FLAG_HAS_SRC }
+    let build_child_links = slot_cnt > 0u32 && slot_cnt <= 65_535u32
+    if build_child_links { flags = flags | IRPACK_FLAG_CHILD_LINKS }
+
+    let code_off = align_up(strtab_off + strtab_len, page_shift)
+    let src_off = code_off + code_total
+    let dist_off = src_off + src_total
+    let body_len = dist_off + dist_total
+    let total_size = body_len + IRPACK_FOOTER_LEN
+
+    // Single exact allocation: resize `body_len` zeros via memset, keeping 40 B spare for footer.
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.resize(body_len, 0u8)
 
     let mask: u64 = if slot_cnt > 0u32 { (slot_cnt - 1u32).to_u64() } else { 0u64 }
     let occupied: Vec<u8> = Vec.filled(slot_cnt.to_u64(), 0u8)
+    let mod_slots_p1: Vec<u16> = if build_child_links { Vec.filled(mod_cnt, 0u16) } else { [] }
+    let pkg_by_name: Map<str, u64> = Map.new()
+
+    let str_cur: u64 = 0u64
+    let code_cur: u64 = 0u64
+    let src_cur: u64 = 0u64
 
     let idx: u64 = 0u64
     while idx < mod_cnt {
         let m = mods[idx]
-        if m.fullname.len() > 65_535u64 {
-            fail IrPackError.NameTooLong { len: m.fullname.len() }
+        let fl = m.fullname.len()
+        let rl = m.relpath.len()
+        let cl = m.code_bytes.len()
+        let sl = m.src_bytes.len()
+
+        let name_off = str_cur.to_u32()
+        if fl > 0u64 {
+            out.copy_from_str(strtab_off + str_cur, m.fullname, 0u64, fl)
+            str_cur += fl
         }
-        if m.relpath.len() > 65_535u64 {
-            fail IrPackError.NameTooLong { len: m.relpath.len() }
+        let rel_off = str_cur.to_u32()
+        if rl > 0u64 {
+            out.copy_from_str(strtab_off + str_cur, m.relpath, 0u64, rl)
+            str_cur += rl
         }
-        let name_off = strtab.len().to_u32()
-        strtab.push_str(m.fullname)
-        let name_len = m.fullname.len().to_u16()
 
-        let rel_off = strtab.len().to_u32()
-        strtab.push_str(m.relpath)
-        let rel_len = m.relpath.len().to_u16()
+        let code_rel_off = code_cur.to_u32()
+        if cl > 0u64 {
+            out.copy_from_slice(code_off + code_cur, m.code_bytes.view_of(), 0u64, cl)
+            code_cur += cl
+        }
 
-        let code_rel_off = code_sec.len().to_u32()
-        let code_len = m.code_bytes.len().to_u32()
-        code_sec.push_bytes(m.code_bytes.view_of())
-
-        let src_rel_off = src_sec.len().to_u32()
-        let src_len = m.src_bytes.len().to_u32()
-        if src_len > 0u32 {
-            src_sec.push_bytes(m.src_bytes.view_of())
+        let src_rel_off = src_cur.to_u32()
+        if sl > 0u64 {
+            out.copy_from_slice(src_off + src_cur, m.src_bytes.view_of(), 0u64, sl)
+            src_cur += sl
         }
 
         let eflags: u16 = 0u16
         if m.is_pkg { eflags = eflags | IRPACK_MOD_IS_PKG }
         if m.has_disk_dir { eflags = eflags | IRPACK_MOD_HAS_DISK_DIR }
-        if src_len > 0u32 { eflags = eflags | IRPACK_MOD_HAS_SRC }
+        if sl > 0u64 { eflags = eflags | IRPACK_MOD_HAS_SRC }
+        if is_canonical_relpath(m.fullname, m.relpath, m.is_pkg) {
+            eflags = eflags | IRPACK_MOD_STD_RELPATH
+        }
 
         let h = irpack_hash_name(m.fullname)
         let probe: u64 = h.to_u64() & mask
@@ -216,12 +273,15 @@ pub fn encode_irpack(
                 occupied[probe] = 1u8
                 let soff = table_off + probe * IRPACK_SLOT_LEN
                 out.put_u32_le(soff, h)
-                out.put_u16_le(soff + 4u64, name_len)
+                out.put_u16_le(soff + 4u64, fl.to_u16())
                 out.put_u16_le(soff + 6u64, eflags)
                 out.put_u32_le(soff + 8u64, name_off)
                 out.put_u32_le(soff + 12u64, code_rel_off)
-                out.put_u32_le(soff + 16u64, code_len)
+                out.put_u32_le(soff + 16u64, cl.to_u32())
                 out.put_u32_le(soff + 20u64, idx.to_u32())
+                if build_child_links {
+                    mod_slots_p1[idx] = (probe + 1u64).to_u16()
+                }
                 placed = true
                 break
             }
@@ -230,50 +290,74 @@ pub fn encode_irpack(
         }
         if !placed { fail IrPackError.TableFull }
 
+        if build_child_links && m.is_pkg {
+            pkg_by_name.insert(m.fullname.clone(), idx)
+        }
+
         let aoff = aux_off + idx * IRPACK_AUX_LEN
         out.put_u32_le(aoff, rel_off)
-        out.put_u16_le(aoff + 4u64, rel_len)
+        out.put_u16_le(aoff + 4u64, rl.to_u16())
         out.put_u16_le(aoff + 6u64, 0u16)
         out.put_u32_le(aoff + 8u64, src_rel_off)
-        out.put_u32_le(aoff + 12u64, src_len)
+        out.put_u32_le(aoff + 12u64, sl.to_u32())
         out.put_u32_le(aoff + 16u64, m.dist_idx)
         out.put_u32_le(aoff + 20u64, 0u32)
         idx += 1u64
     }
 
-    let strtab_len = strtab.len()
-    out.push_bytes(strtab.view_of())
-
-    let code_off = align_up(out.len(), page_shift)
-    let code_pad = code_off - out.len()
-    push_zeros(mut out, code_pad)
-    out.push_bytes(code_sec.view_of())
-
-    let src_off = out.len()
-    out.push_bytes(src_sec.view_of())
-
-    let dist_off = out.len()
-    if dists.len() > 0u64 {
-        out.push_u32_le(dists.len().to_u32())
-        for d in dists {
-            if d.name.len() > 65_535u64 || d.version.len() > 65_535u64 {
-                fail IrPackError.NameTooLong { len: d.name.len() }
+    // Wire O(children) intrusive per-package child slot lists in `aux[+20..+24]`.
+    if build_child_links && pkg_by_name.len() > 0u64 {
+        let first_child: Vec<u16> = Vec.filled(mod_cnt, 0u16)
+        let r_i = mod_cnt
+        while r_i > 0u64 {
+            r_i -= 1u64
+            let nm = mods[r_i].fullname
+            if rfind_dot(nm) is .Some(dot_pos) {
+                if dot_pos > 0u64 {
+                    let parent_nm = nm[0..dot_pos]
+                    if pkg_by_name.lookup(parent_nm) is .Some(pidx) {
+                        let prev = first_child[pidx]
+                        first_child[pidx] = mod_slots_p1[r_i]
+                        if prev != 0u16 {
+                            out.put_u16_le(aux_off + r_i * IRPACK_AUX_LEN + 22u64, prev)
+                        }
+                    }
+                }
             }
-            out.push_u16_le(d.name.len().to_u16())
-            out.push_u16_le(d.version.len().to_u16())
-            out.push_u32_le(d.metadata.len().to_u32())
-            out.push_u32_le(d.entry_points.len().to_u32())
-            out.push_u32_le(d.top_level.len().to_u32())
-            out.push_str(d.name)
-            out.push_str(d.version)
-            out.push_str(d.metadata)
-            out.push_str(d.entry_points)
-            out.push_str(d.top_level)
+        }
+        let p_i: u64 = 0u64
+        while p_i < mod_cnt {
+            let head = first_child[p_i]
+            if head != 0u16 {
+                out.put_u16_le(aux_off + p_i * IRPACK_AUX_LEN + 20u64, head)
+            }
+            p_i += 1u64
         }
     }
 
-    let body_len = out.len()
-    let total_size = body_len + IRPACK_FOOTER_LEN
+    if dists.len() > 0u64 {
+        let dcur = dist_off
+        out.put_u32_le(dcur, dists.len().to_u32())
+        dcur += 4u64
+        for d in dists {
+            let nl = d.name.len()
+            let vl = d.version.len()
+            let ml = d.metadata.len()
+            let el = d.entry_points.len()
+            let tl = d.top_level.len()
+            out.put_u16_le(dcur, nl.to_u16())
+            out.put_u16_le(dcur + 2u64, vl.to_u16())
+            out.put_u32_le(dcur + 4u64, ml.to_u32())
+            out.put_u32_le(dcur + 8u64, el.to_u32())
+            out.put_u32_le(dcur + 12u64, tl.to_u32())
+            dcur += 16u64
+            if nl > 0u64 { out.copy_from_str(dcur, d.name, 0u64, nl); dcur += nl }
+            if vl > 0u64 { out.copy_from_str(dcur, d.version, 0u64, vl); dcur += vl }
+            if ml > 0u64 { out.copy_from_str(dcur, d.metadata, 0u64, ml); dcur += ml }
+            if el > 0u64 { out.copy_from_str(dcur, d.entry_points, 0u64, el); dcur += el }
+            if tl > 0u64 { out.copy_from_str(dcur, d.top_level, 0u64, tl); dcur += tl }
+        }
+    }
 
     // Write 96-byte header (`"IRPACK01"` = 0x41505249, 0x31304b43 LE).
     out.put_u32_le(0u64, 0x4150_5249u32)
@@ -390,7 +474,7 @@ pub fn irpack_lookup(data: [u8], hdr: IrPackHeader, fullname: [u8]) -> Option<Ir
             let name_off = std.bytes.load_u32_le(data, soff + 8u64).to_u64()
             let abs_name = hdr.strtab_off + name_off
             if abs_name + name_len <= hdr.strtab_off + hdr.strtab_len {
-                if bytes_eq_slice(data[abs_name..abs_name + name_len], fullname) {
+                if std.bytes.cmp(data[abs_name..abs_name + name_len], fullname) == Ordering.Equal {
                     let eflags = std.bytes.load_u16_le(data, soff + 6u64)
                     let code_rel = std.bytes.load_u32_le(data, soff + 12u64).to_u64()
                     let code_len = std.bytes.load_u32_le(data, soff + 16u64).to_u64()

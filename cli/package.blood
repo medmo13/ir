@@ -1,6 +1,6 @@
 Package {
     name: "ir"
-    version: "0.0.15"
+    version: "0.0.16"
     entry: "ir.main"
     ffi: Ffi {
         symbols: ["ir_vfs_*", "ir_net_*", "ir_sandbox_*"]

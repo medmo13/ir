@@ -1,6 +1,6 @@
 Package {
     name: "ir.core"
-    version: "0.0.15"
+    version: "0.0.16"
     caps: []
     test_caps: [.Env, .Fs, .Process, .Stdio]
     deps: [

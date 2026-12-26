@@ -217,6 +217,13 @@ def dir_bytes(path: Path) -> int:
 
 
 def main() -> None:
+    if hasattr(os, "sched_setaffinity"):
+        try:
+            avail = sorted(os.sched_getaffinity(0))
+            if len(avail) > 12:
+                os.sched_setaffinity(0, set(avail[:12]))
+        except OSError:
+            pass
     tmp = Path("/tmp/ir_phase2_bench")
     if tmp.exists():
         shutil.rmtree(tmp)

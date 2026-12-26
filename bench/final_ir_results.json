@@ -1,51 +1,84 @@
 {
   "versions": {
-    "ir": "ir 0.0.15 (Blood 0.0.22)",
+    "ir": "ir 0.0.16 (Infrarouge \u2014 Blood 0.0.22)",
     "uv": "uv 0.11.19 (x86_64-unknown-linux-gnu)",
     "python": "3.14.4"
   },
   "binary_bytes": {
-    "ir": 3034424,
+    "ir": 2850104,
     "uv": 60184464
   },
   "install_29w_966py_ms": {
-    "pip": 345.39,
-    "uv_compile_bytecode": 130.513,
-    "ir_hardlink_compile_bytecode": 20.121,
-    "ir_irpack_merged": 7.916
+    "pip": 318.772,
+    "uv_compile_bytecode": 138.906,
+    "ir_hardlink_compile_bytecode": 2.924,
+    "ir_irpack_merged": 1.569
   },
   "lock_check": {
     "project": "hermes-agent",
     "uv_lock_bytes": 1251371,
     "ir_lock_bin_bytes": 35674,
-    "uv_check_ms": 48.641,
-    "ir_check_ms": 1.215,
-    "speedup": 40.03
+    "ir_compile_sidecar_ms": 1.734,
+    "uv_check_ms": 26.199,
+    "ir_check_ms": 0.636,
+    "speedup": 41.19
   },
   "cold_import_966_ms": {
-    "std_venv": 37.433,
-    "irpack_merged": 23.518
+    "std_venv": 43.011,
+    "irpack_merged": 19.79
   },
   "lazy_import_180mods_ms": {
-    "eager": 16.919,
-    "lazy": 18.541
+    "eager": 9.88,
+    "lazy": 8.833
+  },
+  "lazy_import_180mods_realistic_ms": {
+    "eager": 45.977,
+    "lazy": 12.048,
+    "speedup": 3.82
+  },
+  "bench_core_5000": {
+    "iters": 5000,
+    "sink": 10158752,
+    "pep440_ns_per_op": 23.3648,
+    "pep508_ns_per_op": 262.6514,
+    "solver_ns_per_op": 10072.54,
+    "lock_encode_ns_per_op": 14052.716,
+    "lock_decode_ns_per_op": 6163.8562,
+    "irpack_build_ns_per_op": 5295.796,
+    "irpack_lookup_ns_per_op": 12.2782,
+    "irpack_lookup_allocs": 0,
+    "bottleneck": "lock_encode",
+    "bottleneck_ns_per_op": 14052.716,
+    "pep503_ns": 28.5566,
+    "pep503_allocs": 0,
+    "pep440_ns": 23.3648,
+    "pep440_allocs": 0,
+    "marker_ns": 0.3688,
+    "marker_allocs": 0,
+    "lock_verify_100p_ns": 390.6524,
+    "lock_verify_100p_allocs": 0,
+    "lock_bin_bytes": 11186,
+    "botocore_3000v_us": 46.643,
+    "chain_200p_us": 22.134,
+    "chain_500p_us": 83.995,
+    "diamond_50p_us": 8.275
   },
   "differentiators": {
     "http_pep691_fetch_ok": true,
     "http_tamper_rejected": true,
     "offline_net_loaded": false,
-    "ir_undo_us": 378,
-    "ir_doctor_us": 846,
+    "ir_undo_us": 109,
+    "ir_doctor_us": 388,
     "ir_doctor_scanned": 1,
     "ir_audit_alerts": 1,
     "ir_bundle_pruned_files": 30,
     "ir_bundle_pruned_bytes": 82394,
     "ir_bundle_zip_bytes": 143420,
-    "ir_bundle_elapsed_us": 8819,
+    "ir_bundle_elapsed_us": 4133,
     "ir_oci_reproducible": true,
-    "ir_oci_elapsed_us": 7700,
+    "ir_oci_elapsed_us": 2594,
     "ir_oci_layers": 4,
-    "ir_oci_digest": "sha256:2142299a7e9e5fe788c649e523bbdc8bf6160255e56370665e07301d0e148eeb",
+    "ir_oci_digest": "sha256:39af5cc05f2b3855a7f6c80d7c7b4860405d8f1b321aebdd20cfb93c73c9653e",
     "ir_notebook_headless_ok": true,
     "ir_mcp_stdio_ok": true,
     "ir_sandbox_status": "blocked-by-kernel"

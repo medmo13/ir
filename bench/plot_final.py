@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render publication-grade 2x2 final benchmark summary for Infrarouge (ir 0.0.15)."""
+"""Render publication-grade 2x2 final benchmark summary for Infrarouge (ir 0.0.16)."""
 import json
 from pathlib import Path
 
@@ -51,8 +51,8 @@ def main() -> None:
     labels_a = [
         "pip\n(with .pyc)",
         "uv 0.11.19\n(--compile-bytecode)",
-        "ir 0.0.15 hardlink\n(--compile-bytecode)",
-        "ir 0.0.15\nIRPACK01 merged",
+        "ir 0.0.16 hardlink\n(--compile-bytecode)",
+        "ir 0.0.16\nIRPACK01 merged",
     ]
     vals_a = [
         inst["pip"],
@@ -94,7 +94,7 @@ def main() -> None:
         x_b = np.arange(2)
         w = 0.34
         b1 = ax.bar(x_b - w / 2, [100.0, 100.0], width=w, color=c_uv, label="uv 0.11.19 (baseline = 100%)", zorder=3)
-        b2 = ax.bar(x_b + w / 2, ir_pct, width=w, color=c_ir, label="ir 0.0.15 (libc.so.6 only)", zorder=3)
+        b2 = ax.bar(x_b + w / 2, ir_pct, width=w, color=c_ir, label="ir 0.0.16 (libc.so.6 only)", zorder=3)
         ax.set_xticks(x_b)
         ax.set_xticklabels(cats_b, fontsize=8.5)
         ax.set_ylabel("Relative to uv 0.11.19 (%)")
@@ -111,30 +111,36 @@ def main() -> None:
 
     # (c) Python 3.14.4 import latency (full 966 mods & selective 180 mods)
     ax = axes[1, 0]
-    cats_c = ["Full import\n(966 modules)", "Selective import\n(180 mods, use 1)"]
-    base_c = [imp["std_venv"], lzy["eager"]]
-    opt_c = [imp["irpack_merged"], lzy["lazy"]]
-    x_c = np.arange(2)
+    rlzy = d.get("lazy_import_180mods_realistic_ms")
+    if rlzy:
+        cats_c = ["Full import\n(966 mods)", "180 stub mods\n(use 1)", "180 class mods\n(use 1)"]
+        base_c = [imp["std_venv"], lzy["eager"], rlzy["eager"]]
+        opt_c = [imp["irpack_merged"], lzy["lazy"], rlzy["lazy"]]
+    else:
+        cats_c = ["Full import\n(966 modules)", "Selective import\n(180 mods, use 1)"]
+        base_c = [imp["std_venv"], lzy["eager"]]
+        opt_c = [imp["irpack_merged"], lzy["lazy"]]
+    x_c = np.arange(len(cats_c))
     w = 0.34
     b1 = ax.bar(x_c - w / 2, base_c, width=w, color=c_pip, label="Standard / eager import", zorder=3)
     b2 = ax.bar(x_c + w / 2, opt_c, width=w, color=c_teal, label="IRPACK01 / --lazy", zorder=3)
     ax.set_xticks(x_c)
-    ax.set_xticklabels(cats_c, fontsize=8.5)
+    ax.set_xticklabels(cats_c, fontsize=8.3)
     ax.set_ylabel("Median wall time (ms)")
     ax.set_title("(c) Python 3.14.4 import latency", loc="left", pad=8)
-    ax.set_ylim(0, max(base_c) * 1.32)
+    ax.set_ylim(0, max(base_c) * 1.56)
     ax.grid(axis="y", zorder=0)
     for bar, v in zip(b1, base_c):
-        ax.text(bar.get_x() + bar.get_width() / 2, v + 1.1, f"{v:.1f} ms", ha="center", va="bottom", fontsize=8.1, color="#334155")
+        ax.text(bar.get_x() + bar.get_width() / 2, v + 0.9, f"{v:.1f} ms", ha="center", va="bottom", fontsize=7.8, color="#334155")
     for bar, v, bv in zip(b2, opt_c, base_c):
-        ax.text(bar.get_x() + bar.get_width() / 2, v + 1.1, f"{v:.1f} ms\n({bv / v:.2f}x)", ha="center", va="bottom", fontsize=8.0, color=c_teal, fontweight="bold")
+        ax.text(bar.get_x() + bar.get_width() / 2, v + 0.9, f"{v:.1f} ms\n({bv / v:.2f}x)", ha="center", va="bottom", fontsize=7.8, color=c_teal, fontweight="bold")
     if p2 and "cold_import_966mods" in p2:
         oa_std = p2["cold_import_966mods"]["std_venv"]["syscalls"]["openat"]
         oa_pk = p2["cold_import_966mods"]["irpack_merged"]["syscalls"]["openat"]
-        ax.text(0.98, 0.77, f"966-mod openat:\n{oa_std:,} -> {oa_pk:,} ({oa_std / oa_pk:.1f}x fewer)",
-                transform=ax.transAxes, ha="right", va="top", fontsize=7.8,
-                bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f0fdfa", "edgecolor": "#99f6e4"})
-    ax.legend(loc="upper right", frameon=False, fontsize=7.9)
+        ax.text(0.02, 0.97, f"966-mod openat: {oa_std:,} -> {oa_pk:,} ({oa_std / oa_pk:.1f}x fewer)",
+                transform=ax.transAxes, ha="left", va="top", fontsize=7.6,
+                bbox={"boxstyle": "round,pad=0.30", "facecolor": "#f0fdfa", "edgecolor": "#99f6e4"})
+    ax.legend(loc="upper right", bbox_to_anchor=(0.99, 0.98), frameon=False, fontsize=7.8)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
@@ -168,7 +174,7 @@ def main() -> None:
     ax.set_yticklabels(labels_d, fontsize=8.4)
     ax.invert_yaxis()
     ax.set_xlabel("In-process latency (ms)")
-    ax.set_title("(d) Built-in differentiators (ir 0.0.15)", loc="left", pad=8)
+    ax.set_title("(d) Built-in differentiators (ir 0.0.16)", loc="left", pad=8)
     ax.set_xlim(0, max(vals_d) * 1.48)
     ax.grid(axis="x", zorder=0)
     notes_d = [
@@ -191,7 +197,7 @@ def main() -> None:
 
     fig.text(
         0.5, 0.02,
-        f"Linux x86-64 ext4, CPython {d['versions']['python']}  |  ir 0.0.15: {ir_mb:.2f} MiB (libc.so.6 only, 0 offline dlopen)  |  Sandbox: {diff['ir_sandbox_status']}",
+        f"Linux x86-64 ext4, CPython {d['versions']['python']}  |  ir 0.0.16: {ir_mb:.2f} MiB (libc.so.6 only, 0 offline dlopen)  |  Sandbox: {diff['ir_sandbox_status']}",
         ha="center", va="center", fontsize=8.1, color="#475569",
     )
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Complete end-to-end verification & benchmark suite for Infrarouge (ir 0.0.15).
+"""Complete end-to-end verification & benchmark suite for Infrarouge (ir 0.0.16).
 
 Tests and benchmarks ALL 6 phases against uv 0.11.19 and pip inside an isolated
 /tmp/ir_full_bench workspace (never mutates ~/.cache/uv/; cleans up on exit).
@@ -99,7 +99,35 @@ def run_timed(cmd: list[str], env: dict[str, str], runs: int = 7) -> float:
     return round(statistics.median(ts), 3)
 
 
+def run_timed_pair(cmd_a: list[str], env_a: dict[str, str], cmd_b: list[str], env_b: dict[str, str], runs: int = 11) -> tuple[float, float]:
+    ta, tb = [], []
+    for i in range(runs + 2):
+        t0 = time.perf_counter_ns()
+        ra = subprocess.run(cmd_a, env=env_a, capture_output=True, text=True)
+        dta = (time.perf_counter_ns() - t0) / 1e6
+        if ra.returncode != 0:
+            raise RuntimeError(f"Command failed: {cmd_a}\n{ra.stderr}")
+        t0 = time.perf_counter_ns()
+        rb = subprocess.run(cmd_b, env=env_b, capture_output=True, text=True)
+        dtb = (time.perf_counter_ns() - t0) / 1e6
+        if rb.returncode != 0:
+            raise RuntimeError(f"Command failed: {cmd_b}\n{rb.stderr}")
+        if i >= 2:
+            ta.append(dta)
+            tb.append(dtb)
+    return round(statistics.median(ta), 3), round(statistics.median(tb), 3)
+
+
 def main() -> None:
+    # Pin benchmark harness & all child tools (pip, uv, python3, ir) to P-cores 0..11 on hybrid x86-64 CPUs
+    # to eliminate random E-core frequency-scaling lottery while preserving 12-thread parallelism for uv & ir.
+    if hasattr(os, "sched_setaffinity"):
+        try:
+            avail = sorted(os.sched_getaffinity(0))
+            if len(avail) > 12:
+                os.sched_setaffinity(0, set(avail[:12]))
+        except OSError:
+            pass
     tmp = Path("/tmp/ir_full_bench")
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -200,27 +228,61 @@ def main() -> None:
             hd.mkdir()
             shutil.copy2(hermes_dir / "pyproject.toml", hd / "pyproject.toml")
             shutil.copy2(hermes_dir / "uv.lock", hd / "uv.lock")
-            subprocess.run([str(IR_BIN), "lock", "--compile-sidecar", "--project", str(hd)], check=True, env=env_ir)
-            ir_lk_ms = run_timed([str(IR_BIN), "lock", "--check", "--frozen", "--project", str(hd)], env_ir, runs=9)
+            ir_sc_ms = run_timed([str(IR_BIN), "lock", "--compile-sidecar", "--project", str(hd)], env_ir, runs=9)
+            ir_lk_ms = run_timed([str(IR_BIN), "lock", "--check", "--frozen", "--project", str(hd)], env_ir, runs=11)
             uv_lk_ms = run_timed([UV_BIN, "lock", "--check", "--offline", "--project", str(hd)], env_uv, runs=7)
             lock_bench = {
                 "project": "hermes-agent",
                 "uv_lock_bytes": (hd / "uv.lock").stat().st_size,
                 "ir_lock_bin_bytes": (hd / ".ir/lock.bin").stat().st_size,
+                "ir_compile_sidecar_ms": ir_sc_ms,
                 "uv_check_ms": uv_lk_ms,
                 "ir_check_ms": ir_lk_ms,
                 "speedup": round(uv_lk_ms / ir_lk_ms, 2),
             }
 
-        # 4. Selective import: eager vs ir run --lazy (imports 200 modules, calls only 1)
+        # 4. Selective import: eager vs ir run --lazy (180 1-line stub modules + realistic 180 class modules, call 1)
         lazy_script = tmp / "lazy_demo.py"
         lazy_script.write_text(
             "import importlib\n"
             "mods = [importlib.import_module(f'pkg{p:02d}.m{m:03d}') for p in range(1, 7) for m in range(30)]\n"
             "print(mods[0].f(10))\n"
         )
-        t_eager = run_timed([str(wv_pk / "bin/python"), str(lazy_script)], env_ir, runs=7)
-        t_lazy = run_timed([str(wv_pk / "bin/python"), str(lazy_script)], dict(env_ir, IR_LAZY_IMPORTS="1"), runs=7)
+        t_eager, t_lazy = run_timed_pair(
+            [str(wv_pk / "bin/python"), str(lazy_script)], env_ir,
+            [str(wv_pk / "bin/python"), "-X", "ir_lazy", str(lazy_script)], dict(env_ir, IR_LAZY_IMPORTS="1"),
+            runs=13,
+        )
+
+        rwh = tmp / "rwh"
+        rwh.mkdir()
+        rwheels = []
+        for p in range(1, 7):
+            rpkg = f"rpkg{p:02d}"
+            rfiles = {f"{rpkg}/__init__.py": b'VER = "1.0.0"\n'}
+            for m in range(30):
+                rbody = "\n".join(
+                    [f"class Schema_{k}:\n    field_{k} = {k}\n    def validate(self, v): return v + {k}\n" for k in range(25)]
+                    + [f"def f(x): return x + {p * 100 + m}\n"]
+                )
+                rfiles[f"{rpkg}/m{m:03d}.py"] = rbody.encode()
+            rwp = rwh / f"{rpkg}-1.0.0-py3-none-any.whl"
+            write_wheel(rwp, rpkg, "1.0.0", rfiles)
+            rwheels.append(str(rwp))
+        wv_rpk = tmp / "wv_rpk"
+        run_checked([str(IR_BIN), "venv", str(wv_rpk), "--python", PY_BIN, "--cache-dir", str(ir_cache)])
+        run_checked([str(IR_BIN), "install-wheels", "--venv", str(wv_rpk), "--cache-dir", str(ir_cache), "--mode", "irpack-merged", "--python", PY_BIN, *rwheels])
+        rlazy_script = tmp / "rlazy_demo.py"
+        rlazy_script.write_text(
+            "import importlib\n"
+            "mods = [importlib.import_module(f'rpkg{p:02d}.m{m:03d}') for p in range(1, 7) for m in range(30)]\n"
+            "print(mods[0].f(10))\n"
+        )
+        t_reager, t_rlazy = run_timed_pair(
+            [str(wv_rpk / "bin/python"), str(rlazy_script)], env_ir,
+            [str(wv_rpk / "bin/python"), "-X", "ir_lazy", str(rlazy_script)], dict(env_ir, IR_LAZY_IMPORTS="1"),
+            runs=13,
+        )
 
         # 5. Live loopback HTTP PEP 691 + audited streaming SHA-256 + tamper quarantine delete
         tiny_buf = write_wheel(tmp / "tiny.whl", "tiny", "1.0.0", {"tiny/__init__.py": b"V = 1\n"})
@@ -326,8 +388,15 @@ def main() -> None:
 
         # 14. Cold import 966 modules (std vs irpack)
         imp_all = "import importlib\nfor p in range(29):\n  importlib.import_module(f'pkg{p:02d}')\n  for m in range(33 if p<9 else 32): importlib.import_module(f'pkg{p:02d}.m{m:03d}')\n"
-        t_imp_std = run_timed([str(wv_hl / "bin/python"), "-c", imp_all], env_ir, runs=7)
-        t_imp_pk = run_timed([str(wv_pk / "bin/python"), "-c", imp_all], env_ir, runs=7)
+        t_imp_std, t_imp_pk = run_timed_pair(
+            [str(wv_hl / "bin/python"), "-c", imp_all], env_ir,
+            [str(wv_pk / "bin/python"), "-c", imp_all], env_ir,
+            runs=11,
+        )
+
+        # 15. Self-profiling core subsystem telemetry (ir bench-core --iters 5000 --json)
+        rbc = run_checked([str(IR_BIN), "bench-core", "--iters", "5000", "--json"])
+        bench_core_j = json.loads(rbc.stdout)
 
         results = {
             "versions": {
@@ -345,6 +414,12 @@ def main() -> None:
             "lock_check": lock_bench,
             "cold_import_966_ms": {"std_venv": t_imp_std, "irpack_merged": t_imp_pk},
             "lazy_import_180mods_ms": {"eager": t_eager, "lazy": t_lazy},
+            "lazy_import_180mods_realistic_ms": {
+                "eager": t_reager,
+                "lazy": t_rlazy,
+                "speedup": round(t_reager / t_rlazy, 2),
+            },
+            "bench_core_5000": bench_core_j,
             "differentiators": {
                 "http_pep691_fetch_ok": fetch_ok,
                 "http_tamper_rejected": tamper_blocked,

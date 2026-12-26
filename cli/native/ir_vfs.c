@@ -464,3 +464,107 @@ int32_t ir_vfs_batch_link(
     return failures;
 }
 
+#ifndef _WIN32
+static int ir_symlinkat_replace(const char *target, int dfd, const char *linkpath) {
+    if (symlinkat(target, dfd, linkpath) == 0) return 0;
+    if (errno == EEXIST) {
+        (void)unlinkat(dfd, linkpath, 0);
+        if (symlinkat(target, dfd, linkpath) == 0) return 0;
+    }
+    return -errno;
+}
+
+static int ir_writeat_file(int dfd, const char *relpath, const uint8_t *data, size_t len) {
+    int fd = openat(dfd, relpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    return 0;
+}
+#endif
+
+// Single-shot PEP 405 venv scaffold using dfd-relative mkdirat/symlinkat/openat (~16 syscalls, 0 temp renames).
+int32_t ir_vfs_scaffold_venv_s(
+    const uint8_t *venv_dir,
+    size_t venv_len,
+    const uint8_t *real_exe,
+    size_t real_exe_len,
+    const uint8_t *py_dir_name,
+    size_t py_dir_len,
+    const uint8_t *cfg_bytes,
+    size_t cfg_len
+) {
+#ifdef _WIN32
+    (void)venv_dir; (void)venv_len; (void)real_exe; (void)real_exe_len;
+    (void)py_dir_name; (void)py_dir_len; (void)cfg_bytes; (void)cfg_len;
+    return -38;
+#else
+    char vbuf[4096];
+    char ebuf[4096];
+    char pbuf[128];
+    if (ir_copy_cpath(venv_dir, venv_len, vbuf) != 0) return -22;
+    if (ir_copy_cpath(real_exe, real_exe_len, ebuf) != 0) return -22;
+    if (py_dir_len == 0 || py_dir_len >= sizeof(pbuf) || memchr(py_dir_name, '\0', py_dir_len) != NULL) return -22;
+    memcpy(pbuf, py_dir_name, py_dir_len);
+    pbuf[py_dir_len] = '\0';
+
+    int mrc = ir_mkdir_p_fast_posix(vbuf);
+    if (mrc != 0) return mrc;
+
+    int dfd = open(vbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+
+    char lib_py[192];
+    char sp_rel[224];
+    char bin_pyxy[192];
+    snprintf(lib_py, sizeof(lib_py), "lib/%s", pbuf);
+    snprintf(sp_rel, sizeof(sp_rel), "lib/%s/site-packages", pbuf);
+    snprintf(bin_pyxy, sizeof(bin_pyxy), "bin/%s", pbuf);
+
+    const char *dirs[7] = { "bin", "lib", lib_py, sp_rel, ".ir", ".ir/generations", ".ir-trash" };
+    for (int i = 0; i < 7; i++) {
+        if (mkdirat(dfd, dirs[i], 0755) != 0 && errno != EEXIST) {
+            int e = errno;
+            close(dfd);
+            return -e;
+        }
+    }
+
+    int rc = ir_symlinkat_replace(ebuf, dfd, "bin/python");
+    if (rc == 0) rc = ir_symlinkat_replace("python", dfd, "bin/python3");
+    if (rc == 0) rc = ir_symlinkat_replace("python", dfd, bin_pyxy);
+    if (rc == 0) rc = ir_writeat_file(dfd, "pyvenv.cfg", cfg_bytes, cfg_len);
+
+    if (rc == 0) {
+        char abs_venv[4096];
+        const char *av = realpath(vbuf, abs_venv);
+        if (!av) av = vbuf;
+        char act_buf[4608];
+        int alen = snprintf(
+            act_buf,
+            sizeof(act_buf),
+            "export VIRTUAL_ENV=\"%s\"\nexport PATH=\"$VIRTUAL_ENV/bin:$PATH\"\nunset PYTHONHOME\n",
+            av
+        );
+        if (alen > 0 && (size_t)alen < sizeof(act_buf)) {
+            rc = ir_writeat_file(dfd, "bin/activate", (const uint8_t *)act_buf, (size_t)alen);
+        } else {
+            rc = -36;
+        }
+    }
+
+    close(dfd);
+    return rc;
+#endif
+}
+

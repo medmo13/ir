@@ -85,6 +85,12 @@ pub extern service IrVfsSys {
         prefer_reflink: i32,
         mut out_status: [u8],
     ) -> i32 = "ir_vfs_batch_link";
+    fn ir_vfs_scaffold_venv_s(
+        venv_dir: [u8],
+        real_exe: [u8],
+        py_dir_name: [u8],
+        cfg_bytes: [u8],
+    ) -> i32 = "ir_vfs_scaffold_venv_s";
 }
 
 pub fn vfs_invoked_as_irx() -> bool needs { IrVfsSys } {
@@ -215,6 +221,15 @@ pub fn vfs_batch_link_packed(
     if count == 0u32 { return 0i32 }
     let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
     IrVfsSys.ir_vfs_batch_link(packed, count, pref, mut out_status)
+}
+
+pub fn vfs_scaffold_venv_native(
+    venv_dir: str,
+    real_exe: str,
+    py_dir_name: str,
+    cfg_txt: str,
+) -> i32 needs { IrVfsSys } {
+    IrVfsSys.ir_vfs_scaffold_venv_s(venv_dir, real_exe, py_dir_name, cfg_txt)
 }
 
 /// Computes SHA-256 via audited OS crypto (`libcrypto.so.3` lazy `dlopen` / `CommonCrypto` / `BCrypt`).

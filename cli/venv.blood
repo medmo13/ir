@@ -74,7 +74,7 @@ pub fn resolve_python_exe(opt_py: Option<str>) -> str needs { std.sys.Fs } {
 pub fn probe_python_cached(opt_py: Option<str>, cache_dir: str) -> PythonInfo needs { std.sys.Fs, std.sys.Process } fails { CasError } {
     let exe = resolve_python_exe(opt_py)
     let st_o: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe))
-    let key_buf = std.bytes.Bytes.new()
+    let key_buf = std.bytes.Bytes.with_capacity(exe.len() + 32u64)
     key_buf.push_str(exe)
     if st_o is .Some(st) {
         key_buf.push_u64_le(st.dev)
@@ -82,8 +82,15 @@ pub fn probe_python_cached(opt_py: Option<str>, cache_dir: str) -> PythonInfo ne
         key_buf.push_u64_le(st.len)
         key_buf.push_i64(st.modified.ns)
     }
-    let k_hex = bytes32_to_hex(std.hash.blake3(key_buf.view_of()))
-    let cache_path = std.path.join(cache_dir, "interpreters/${k_hex}.txt")
+    let cp_buf = std.bytes.Bytes.with_capacity(cache_dir.len() + 84u64)
+    cp_buf.push_str(cache_dir)
+    if !cache_dir.is_empty() && !cache_dir.ends_with("/") {
+        cp_buf.push_byte(47u8)
+    }
+    cp_buf.push_str("interpreters/")
+    bytes32_to_hex_into(std.hash.blake3(key_buf.view_of()), mut cp_buf)
+    cp_buf.push_str(".txt")
+    let cache_path = cp_buf.to_str() ?? ""
 
     let cached_o: Option<str> = try std.sys.Fs.read_text(cache_path)
     if cached_o is .Some(txt) {
@@ -104,8 +111,9 @@ pub fn probe_python_cached(opt_py: Option<str>, cache_dir: str) -> PythonInfo ne
     let .Some(info) = decode_python_info(out.stdout) else {
         fail CasError.Io { msg: "unexpected python probe output" }
     }
-    let _ = try ensure_parent_dir(cache_path)
-    let _ = try std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(encode_python_info(info)).view_of())
+    if (try ensure_parent_dir(cache_path)).is_ok() {
+        let _ = (try std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(encode_python_info(info)).view_of())).is_ok()
+    }
     info
 }
 
@@ -113,13 +121,34 @@ pub fn venv_site_packages(venv_dir: str, info: PythonInfo) -> str {
     std.path.join(venv_dir, "lib/python${info.major}.${info.minor}${info.abiflags}/site-packages")
 }
 
-/// Creates a standard PEP 405 virtual environment in ~6 syscalls without spawning `python -m venv`.
+/// Creates a standard PEP 405 virtual environment via dfd-relative syscalls without spawning `python -m venv`.
 pub fn create_venv_fast(
     venv_dir: str,
     opt_py: Option<str>,
     cache_dir: str,
-) -> PythonInfo needs { std.sys.Fs, std.sys.Process } fails { CasError } {
+) -> PythonInfo needs { std.sys.Fs, std.sys.Process, IrVfsSys } fails { CasError } {
     let info = probe_python_cached(opt_py, cache_dir)?
+    let home = std.path.parent(info.real_exe) catch {
+        NotFound => "/usr/bin"
+    }
+    let cfg_txt = "home = ${home}\ninclude-system-site-packages = false\nversion = ${info.major}.${info.minor}.${info.patch}\nexecutable = ${info.real_exe}\n"
+
+    if std.sys.allows_native_watch() {
+        let py_dir_name = "python${info.major}.${info.minor}"
+        let rc = vfs_scaffold_venv_native(venv_dir, info.real_exe, py_dir_name, cfg_txt)
+        if rc == 0i32 {
+            // If abiflags is non-empty (e.g. free-threaded `python3.14t`), ensure its site-packages exists too.
+            if !info.abiflags.is_empty() {
+                let sp_abi = venv_site_packages(venv_dir, info)
+                let _ = vfs_mkdir_p_fast(sp_abi)
+            }
+            return info
+        }
+        if rc != -38i32 {
+            fail CasError.Io { msg: "native venv scaffold failed (rc=${rc})" }
+        }
+    }
+
     let bin_dir = std.path.join(venv_dir, "bin")
     let sp_dir = venv_site_packages(venv_dir, info)
     let ir_gens = std.path.join(venv_dir, ".ir/generations")
@@ -142,9 +171,9 @@ pub fn create_venv_fast(
     let py3_link = std.path.join(bin_dir, "python3")
     let pyxy_link = std.path.join(bin_dir, "python${info.major}.${info.minor}")
 
-    let _ = try std.sys.Fs.remove(py_link)
-    let _ = try std.sys.Fs.remove(py3_link)
-    let _ = try std.sys.Fs.remove(pyxy_link)
+    let _ = (try std.sys.Fs.remove(py_link)).is_ok()
+    let _ = (try std.sys.Fs.remove(py3_link)).is_ok()
+    let _ = (try std.sys.Fs.remove(pyxy_link)).is_ok()
     std.sys.Fs.symlink(info.real_exe, py_link) catch {
         std.sys.IoError { kind, .. } => fail CasError.Io { msg: "symlink bin/python failed: ${kind}" }
     }
@@ -155,10 +184,6 @@ pub fn create_venv_fast(
         std.sys.IoError { kind, .. } => fail CasError.Io { msg: "symlink bin/pythonX.Y failed: ${kind}" }
     }
 
-    let home = std.path.parent(info.real_exe) catch {
-        NotFound => "/usr/bin"
-    }
-    let cfg_txt = "home = ${home}\ninclude-system-site-packages = false\nversion = ${info.major}.${info.minor}.${info.patch}\nexecutable = ${info.real_exe}\n"
     let cfg_path = std.path.join(venv_dir, "pyvenv.cfg")
     std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(cfg_txt).view_of()) catch {
         std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyvenv.cfg failed: ${kind}" }

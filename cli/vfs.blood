@@ -64,6 +64,27 @@ pub extern service IrVfsSys {
         level: i32,
         mut out_written: u64,
     ) -> i32 = "ir_vfs_zstd_compress_fast";
+    fn ir_vfs_probe_fs_s(
+        path: [u8],
+        mut out_magic: u64,
+        mut out_dev: u64,
+        mut out_bsize: u64,
+        mut out_flags: u64,
+    ) -> i32 = "ir_vfs_probe_fs_s";
+    fn ir_vfs_clone_or_link_s(
+        src: [u8],
+        dst: [u8],
+        prefer_reflink: i32,
+    ) -> i32 = "ir_vfs_clone_or_link_s";
+    fn ir_vfs_chmod_s(path: [u8], mode: u32) -> i32 = "ir_vfs_chmod_s";
+    fn ir_vfs_mkdir_p_s(path: [u8]) -> i32 = "ir_vfs_mkdir_p_s";
+    fn ir_vfs_batch_mkdirs(packed: [u8], count: u32) -> i32 = "ir_vfs_batch_mkdirs";
+    fn ir_vfs_batch_link(
+        packed: [u8],
+        count: u32,
+        prefer_reflink: i32,
+        mut out_status: [u8],
+    ) -> i32 = "ir_vfs_batch_link";
 }
 
 pub fn vfs_invoked_as_irx() -> bool needs { IrVfsSys } {
@@ -131,14 +152,7 @@ pub fn probe_fs_caps(path: str) -> FsCaps needs { std.sys.Fs, IrVfsSys } {
     let out_dev: u64 = 0u64
     let out_bsize: u64 = 4096u64
     let out_flags: u64 = 0u64
-    let rc: i32 = provide { std.mem.Arena } {
-        let cs_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
-        if cs_o is .Some(cs) {
-            IrVfsSys.ir_vfs_probe_fs(cs, mut out_magic, mut out_dev, mut out_bsize, mut out_flags)
-        } else {
-            -1i32
-        }
-    }
+    let rc: i32 = IrVfsSys.ir_vfs_probe_fs_s(path, mut out_magic, mut out_dev, mut out_bsize, mut out_flags)
     if rc != 0i32 {
         return FsCaps {
             magic: 0u64
@@ -170,28 +184,37 @@ pub fn vfs_link_or_clone(src: str, dst: str, prefer_reflink: bool) -> i32 needs 
             }
         }
     }
-    provide { std.mem.Arena } {
-        let csrc_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(src)
-        let cdst_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(dst)
-        if csrc_o is .Some(csrc) && cdst_o is .Some(cdst) {
-            let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
-            IrVfsSys.ir_vfs_clone_or_link(csrc, cdst, pref)
-        } else {
-            -22i32
-        }
-    }
+    let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
+    IrVfsSys.ir_vfs_clone_or_link_s(src, dst, pref)
 }
 
 pub fn vfs_chmod_best_effort(path: str, mode: u32) needs { std.sys.Fs, IrVfsSys } {
     if !std.sys.allows_native_watch() { return }
-    let _ = provide { std.mem.Arena } {
-        let cs_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
-        if cs_o is .Some(cs) {
-            IrVfsSys.ir_vfs_chmod(cs, mode)
-        } else {
-            -1i32
-        }
+    let _ = IrVfsSys.ir_vfs_chmod_s(path, mode)
+}
+
+pub fn vfs_mkdir_p_fast(dir: str) -> i32 needs { std.sys.Fs, IrVfsSys } {
+    if !std.sys.allows_native_watch() {
+        let r = try std.sys.Fs.make_dir_all(dir)
+        return if r is .Ok(_) { 0i32 } else { -5i32 }
     }
+    IrVfsSys.ir_vfs_mkdir_p_s(dir)
+}
+
+pub fn vfs_batch_mkdirs_packed(packed: [u8], count: u32) -> i32 needs { IrVfsSys } {
+    if count == 0u32 { return 0i32 }
+    IrVfsSys.ir_vfs_batch_mkdirs(packed, count)
+}
+
+pub fn vfs_batch_link_packed(
+    packed: [u8],
+    count: u32,
+    prefer_reflink: bool,
+    mut out_status: [u8],
+) -> i32 needs { IrVfsSys } {
+    if count == 0u32 { return 0i32 }
+    let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
+    IrVfsSys.ir_vfs_batch_link(packed, count, pref, mut out_status)
 }
 
 /// Computes SHA-256 via audited OS crypto (`libcrypto.so.3` lazy `dlopen` / `CommonCrypto` / `BCrypt`).

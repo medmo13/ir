@@ -156,33 +156,39 @@ pub fn cas_link_blob_sharded(
     cfg: CasConfig,
 ) needs { std.sys.Fs, IrVfsSys } fails { CasError } {
     let base_src = cas_blob_path(cas_root, digest_hex, 0u64)
+    let check_cap = !std.sys.allows_native_watch() || (!cfg.prefer_reflink && cfg.max_links_cap < 60_000u64)
     let shard: u64 = 0u64
     while shard < 1024u64 {
-        let src = cas_blob_path(cas_root, digest_hex, shard)
-        let st_o: Option<std.sys.Stat> = try std.sys.Fs.stat(src)
-        if st_o is .None {
-            if shard == 0u64 {
-                fail CasError.MissingEntry { path: src }
-            }
-            let raw = std.sys.Fs.read(base_src) catch {
-                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read shard base failed: ${kind}" }
-            }
-            ensure_parent_dir(src) catch {
-                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir shard dir failed: ${kind}" }
-            }
-            std.sys.Fs.write_durable(src, raw.view_of(), std.os.SyncMode.Stable) catch {
-                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write shard failed: ${kind}" }
-            }
-            vfs_chmod_best_effort(src, 0o444u32)
-        } else if st_o is .Some(st) {
-            if !cfg.prefer_reflink && st.nlink >= cfg.max_links_cap {
-                shard += 1u64
-                continue
+        let src = if shard == 0u64 { base_src.clone() } else { cas_blob_path(cas_root, digest_hex, shard) }
+        if shard > 0u64 || check_cap {
+            let st_o: Option<std.sys.Stat> = try std.sys.Fs.stat(src)
+            if st_o is .None {
+                if shard == 0u64 {
+                    fail CasError.MissingEntry { path: src }
+                }
+                let raw = std.sys.Fs.read(base_src) catch {
+                    std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read shard base failed: ${kind}" }
+                }
+                ensure_parent_dir(src) catch {
+                    std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir shard dir failed: ${kind}" }
+                }
+                std.sys.Fs.write_durable(src, raw.view_of(), std.os.SyncMode.Stable) catch {
+                    std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write shard failed: ${kind}" }
+                }
+                vfs_chmod_best_effort(src, 0o444u32)
+            } else if st_o is .Some(st) {
+                if !cfg.prefer_reflink && st.nlink >= cfg.max_links_cap {
+                    shard += 1u64
+                    continue
+                }
             }
         }
         let rc = vfs_link_or_clone(src, dst, cfg.prefer_reflink)
         if rc == 0i32 || rc == 1i32 {
             return
+        }
+        if rc == -2i32 && shard == 0u64 {
+            fail CasError.MissingEntry { path: src }
         }
         if rc == -31i32 {
             shard += 1u64

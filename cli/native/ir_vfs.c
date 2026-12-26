@@ -1,13 +1,23 @@
 // Thin portable C11 leaf for host VFS probing, fast hardlink/reflink, and
 // lazy dlopen of audited OS SHA-256 (zero DT_NEEDED bloat on Linux).
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+static int ir_copy_cpath(const uint8_t *p, size_t len, char out[4096]) {
+    if (!p || len == 0 || len >= 4096) return -22;
+    if (memchr(p, '\0', len) != NULL) return -22;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
 #ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#include <direct.h>
 #pragma comment(lib, "bcrypt.lib")
 
 int32_t ir_vfs_probe_fs(
@@ -52,6 +62,33 @@ int32_t ir_vfs_chmod(const char *path, uint32_t mode) {
     (void)path;
     (void)mode;
     return 0;
+}
+
+static int ir_mkdir_p_fast_win(char *path) {
+    size_t n = strlen(path);
+    while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\')) {
+        path[--n] = '\0';
+    }
+    if (_mkdir(path) == 0 || errno == EEXIST) return 0;
+    if (errno != ENOENT) return -errno;
+    char *sep = strrchr(path, '/');
+    char *sep2 = strrchr(path, '\\');
+    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+    if (!sep || sep == path) return -ENOENT;
+    char saved = *sep;
+    *sep = '\0';
+    int rc = ir_mkdir_p_fast_win(path);
+    *sep = saved;
+    if (rc != 0) return rc;
+    if (_mkdir(path) == 0 || errno == EEXIST) return 0;
+    return -errno;
+}
+
+int32_t ir_vfs_mkdir_p_s(const uint8_t *p, size_t len) {
+    char buf[4096];
+    int rc = ir_copy_cpath(p, len, buf);
+    if (rc != 0) return rc;
+    return ir_mkdir_p_fast_win(buf);
 }
 
 int32_t ir_vfs_sha256_audited(const uint8_t *data, size_t len, uint8_t *out32, size_t out_len) {
@@ -143,6 +180,30 @@ int32_t ir_vfs_clone_or_link(const char *src, const char *dst, int32_t prefer_re
 int32_t ir_vfs_chmod(const char *path, uint32_t mode) {
     if (chmod(path, (mode_t)mode) == 0) return 0;
     return -errno;
+}
+
+static int ir_mkdir_p_fast_posix(char *path) {
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/') {
+        path[--n] = '\0';
+    }
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
+    if (errno != ENOENT) return -errno;
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return -ENOENT;
+    *slash = '\0';
+    int rc = ir_mkdir_p_fast_posix(path);
+    *slash = '/';
+    if (rc != 0) return rc;
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
+    return -errno;
+}
+
+int32_t ir_vfs_mkdir_p_s(const uint8_t *p, size_t len) {
+    char buf[4096];
+    int rc = ir_copy_cpath(p, len, buf);
+    if (rc != 0) return rc;
+    return ir_mkdir_p_fast_posix(buf);
 }
 
 #ifdef __APPLE__
@@ -302,4 +363,104 @@ int32_t ir_vfs_zstd_compress_fast(const uint8_t *src, size_t src_len, uint8_t *d
     (void)src; (void)src_len; (void)dst; (void)dst_cap; (void)level; (void)out_written; return -1;
 }
 #endif
+
+// Zero-Arena [u8] slice entrypoints (eliminates per-call guard-page mprotect/madvise).
+int32_t ir_vfs_probe_fs_s(
+    const uint8_t *path,
+    size_t path_len,
+    uint64_t *out_magic,
+    uint64_t *out_dev,
+    uint64_t *out_bsize,
+    uint64_t *out_flags
+) {
+    char buf[4096];
+    int rc = ir_copy_cpath(path, path_len, buf);
+    if (rc != 0) return rc;
+    return ir_vfs_probe_fs(buf, out_magic, out_dev, out_bsize, out_flags);
+}
+
+int32_t ir_vfs_clone_or_link_s(
+    const uint8_t *src,
+    size_t src_len,
+    const uint8_t *dst,
+    size_t dst_len,
+    int32_t prefer_reflink
+) {
+    char sbuf[4096];
+    char dbuf[4096];
+    int rc1 = ir_copy_cpath(src, src_len, sbuf);
+    if (rc1 != 0) return rc1;
+    int rc2 = ir_copy_cpath(dst, dst_len, dbuf);
+    if (rc2 != 0) return rc2;
+    return ir_vfs_clone_or_link(sbuf, dbuf, prefer_reflink);
+}
+
+int32_t ir_vfs_chmod_s(const uint8_t *path, size_t path_len, uint32_t mode) {
+    char buf[4096];
+    int rc = ir_copy_cpath(path, path_len, buf);
+    if (rc != 0) return rc;
+    return ir_vfs_chmod(buf, mode);
+}
+
+// Batch mkdir -p over `count` NUL-terminated UTF-8 directory paths in `packed`.
+int32_t ir_vfs_batch_mkdirs(const uint8_t *packed, size_t packed_len, uint32_t count) {
+    size_t pos = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (pos >= packed_len) return -22;
+        const uint8_t *nul = (const uint8_t *)memchr(packed + pos, '\0', packed_len - pos);
+        if (!nul) return -22;
+        size_t slen = (size_t)(nul - (packed + pos));
+        int32_t rc = ir_vfs_mkdir_p_s(packed + pos, slen);
+        if (rc != 0) return rc;
+        pos += slen + 1;
+    }
+    return 0;
+}
+
+// Batch hardlink/reflink over `count` (src\0dst\0) pairs in `packed`.
+// Writes 0 on success or negated errno (clamped to 1..255) into `out_status[i]`.
+// Returns total number of non-zero items (0 == 100% linked in one FFI crossing).
+int32_t ir_vfs_batch_link(
+    const uint8_t *packed,
+    size_t packed_len,
+    uint32_t count,
+    int32_t prefer_reflink,
+    uint8_t *out_status,
+    size_t out_len
+) {
+    if (out_len < (size_t)count) return -22;
+    size_t pos = 0;
+    int32_t failures = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (pos >= packed_len) return -22;
+        const uint8_t *s_nul = (const uint8_t *)memchr(packed + pos, '\0', packed_len - pos);
+        if (!s_nul) return -22;
+        const char *src = (const char *)(packed + pos);
+        size_t slen = (size_t)(s_nul - (packed + pos));
+        pos += slen + 1;
+
+        if (pos >= packed_len) return -22;
+        const uint8_t *d_nul = (const uint8_t *)memchr(packed + pos, '\0', packed_len - pos);
+        if (!d_nul) return -22;
+        const char *dst = (const char *)(packed + pos);
+        size_t dlen = (size_t)(d_nul - (packed + pos));
+        pos += dlen + 1;
+
+        if (slen == 0 || dlen == 0) {
+            out_status[i] = 22;
+            failures++;
+            continue;
+        }
+        int32_t rc = ir_vfs_clone_or_link(src, dst, prefer_reflink);
+        if (rc == 0 || rc == 1) {
+            out_status[i] = 0;
+        } else {
+            int32_t e = -rc;
+            if (e <= 0 || e > 254) e = 255;
+            out_status[i] = (uint8_t)e;
+            failures++;
+        }
+    }
+    return failures;
+}
 

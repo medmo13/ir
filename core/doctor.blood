@@ -34,6 +34,29 @@ pub struct HostAbi {
     pub x86_isa_level: u64
 }
 
+/// Fast filename filter for native shared libraries / Python extension modules.
+/// Rejects `.py`, `.pyc`, `.json`, `.a`, and text assets before any file open.
+pub fn is_native_binary_filename(name: str) -> bool {
+    if name.ends_with(".so") || name.ends_with(".pyd") || name.ends_with(".dll") || name.ends_with(".dylib") {
+        return true
+    }
+    name.contains(".so.")
+}
+
+/// Checks a 4-byte file header prefix for ELF (`\x7fELF`), PE (`MZ`), or Mach-O magic
+/// so `bin/*` text/Python scripts (`#!`) are skipped without reading full files.
+pub fn has_native_magic_prefix(prefix: [u8]) -> bool {
+    if prefix.len() < 4u64 { return false }
+    if prefix[0] == 0x7fu8 && prefix[1] == 0x45u8 && prefix[2] == 0x4cu8 && prefix[3] == 0x46u8 {
+        return true
+    }
+    if prefix[0] == 0x4du8 && prefix[1] == 0x5au8 {
+        return true
+    }
+    let m32 = std.bytes.load_u32_le(prefix, 0u64)
+    m32 == binfmt.MH_MAGIC_64 || m32 == 0xcffa_edfeu32 || m32 == 0xbeba_fecau32 || m32 == 0xcafe_babeu32
+}
+
 priv fn parse_ver_pair(s: str) -> Option<(u64, u64)> {
     let parts = s.split(".")
     if parts.len() < 2u64 { return .None }

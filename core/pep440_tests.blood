@@ -10,6 +10,21 @@ priv fn packed_lt_budget(a: u64, b: u64) -> bool {
     a < b
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn spec_str_fast_budget(spec_raw: [u8], cand_raw: [u8], include_pre: bool) -> Option<bool> {
+    spec_str_matches_fast(spec_raw, cand_raw, include_pre)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn spec_set_eval_budget(set: SpecifierSet, cand: Pep440Version, include_pre: bool) -> bool {
+    spec_set_matches(set, cand, include_pre)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn compile_mask_budget(cat: [Pep440Version], set: SpecifierSet, include_pre: bool, mut out_words: [u64]) {
+    compile_spec_mask(cat, set, include_pre, mut out_words)
+}
+
 test "pep440 64-bit packed ordering matches canonical chain" {
     let chain: Vec<str> = [
         "0.9"
@@ -92,12 +107,32 @@ test "pep440 compatible release, wildcard, and bitset mask compile" {
         parse_version("2.0.0")?
     ]
     let words: Vec<u64> = [0u64]
-    compile_spec_mask(cat.view_of(), parse_specifiers("~=1.4.2")?, false, mut words.slice_mut(0, 1))
+    compile_mask_budget(cat.view_of(), parse_specifiers("~=1.4.2")?, false, mut words.slice_mut(0, 1))
     // bit 0 = ABSENT (0), bit 1=1.4.0(0), bit 2=1.4.2(1), bit 3=1.4.5(1), bit 4=1.5.0(0), bit 5=2.0.0(0)
     assert words[0] == ((1u64 << 2u64) | (1u64 << 3u64))
 
-    compile_spec_mask(cat.view_of(), parse_specifiers("==1.4.*")?, false, mut words.slice_mut(0, 1))
+    compile_mask_budget(cat.view_of(), parse_specifiers("==1.4.*")?, false, mut words.slice_mut(0, 1))
     assert words[0] == ((1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64))
+}
+
+test "pep440 zero-alloc [u8] range specifier fast-path covers pre/post/dev, ~=, ==*, >=, <, !=" {
+    assert spec_str_fast_budget(">=1.8,<2.0,!=1.9.1", "1.9.0", false) is .Some(true)
+    assert spec_str_fast_budget(">=1.8,<2.0,!=1.9.1", "1.9.1", false) is .Some(false)
+    assert spec_str_fast_budget(">=1.8,<2.0,!=1.9.1", "2.0.0", false) is .Some(false)
+    assert spec_str_fast_budget("~=1.4.2", "1.4.5.post1", false) is .Some(true)
+    assert spec_str_fast_budget("~=1.4.2", "1.5.0", false) is .Some(false)
+    assert spec_str_fast_budget("==2.14.*", "2.14.3rc1.post2", true) is .Some(true)
+    assert spec_str_fast_budget("==2.14.*", "2.14.3rc1.post2", false) is .Some(false)
+    assert spec_str_fast_budget(">=2.14.0a1,<2.14.3rc2", "2.14.3b2.dev1", false) is .Some(true)
+    assert spec_str_fast_budget("!=1.4.*", "1.5.0", false) is .Some(true)
+    // +local returns .None so caller cleanly falls back to full local-aware matcher
+    assert spec_str_fast_budget(">=1.0", "1.0+cu124", false) is .None
+
+    let compat_set = parse_specifiers("~=1.4.2")?
+    let cand_ok = parse_version("1.4.9")?
+    let cand_hi = parse_version("1.5.0")?
+    assert spec_set_eval_budget(compat_set, cand_ok, false)
+    assert !spec_set_eval_budget(compat_set, cand_hi, false)
 }
 
 test "pep440 differential oracle matches Python packaging library" {
@@ -122,8 +157,12 @@ test "pep440 differential oracle matches Python packaging library" {
             } else if parts[0] == "S" && parts.len() == 4 {
                 let sp = parse_specifiers(parts[1])?
                 let vv = parse_version(parts[2])?
-                let got = if spec_set_matches(sp, vv, true) { "1" } else { "0" }
+                let want_b = parts[3] == "1"
+                let got = if spec_set_eval_budget(sp, vv, true) { "1" } else { "0" }
                 assert got == parts[3]
+                if spec_str_fast_budget(parts[1], parts[2], true) is .Some(fast_b) {
+                    assert fast_b == want_b
+                }
                 checked += 1
             }
         }
@@ -132,4 +171,14 @@ test "pep440 differential oracle matches Python packaging library" {
         // Fallback sanity assertion if packaging is absent
         assert cmp_version(parse_version("1.0")?, parse_version("1.0+cu124")?) is .Less
     }
+}
+
+pub fn bench_pep440_spec_fast(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if spec_str_matches_fast(">=1.8,<2.0,!=1.9.1", "1.9.5rc1.post2", true) is .Some(true) {
+            acc += 1u64
+        }
+    }
+    acc
 }

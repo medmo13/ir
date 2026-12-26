@@ -16,6 +16,18 @@ pub enum DeltaError {
     CorruptStream
 }
 
+@derive(Eq, Show, Copy)
+pub struct RangeDeltaPolicy {
+    pub opt_in_delta: bool
+    pub require_hashes: bool
+    pub verify_attestations: bool
+}
+
+/// Typed policy check hard-disabling Range delta under `--require-hashes` or PEP 740 attestations.
+pub fn allow_range_delta(policy: RangeDeltaPolicy) -> bool {
+    policy.opt_in_delta && !policy.require_hashes && !policy.verify_attestations
+}
+
 /// Hard-disables Range delta whenever outer-wheel hashes or PEP 740 attestations are required.
 pub fn can_use_range_delta(opt_in_delta: bool, require_hashes: bool, verify_attestations: bool) -> bool {
     opt_in_delta && !require_hashes && !verify_attestations

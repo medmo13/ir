@@ -1,20 +1,105 @@
 /// CLI handler for `< 2 ms` `ir doctor` (ELF64 / PE32+ / Mach-O 64 ABI, ISA, & OpenMP ODR scan).
 namespace ir
 
+priv fn find_venv_site_packages_fast(venv_dir: str, cache_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let lib_dir = std.path.join(venv_dir, "lib")
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(lib_dir)
+    if entries_o is .Some(entries) {
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir && e.name.starts_with("python") {
+                let cand = std.path.join(std.path.join(lib_dir, e.name), "site-packages")
+                if (try std.sys.Fs.exists(cand)).unwrap_or(false) {
+                    return cand
+                }
+            }
+        }
+    }
+    let info_o: Option<PythonInfo> = try probe_python_cached(.None, cache_dir)
+    if info_o is .Some(info) { venv_site_packages(venv_dir, info) } else { venv_dir.clone() }
+}
+
 priv fn collect_native_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
     let .Some(entries) = entries_o else { return }
     for e in entries {
-        if e.name == "__pycache__" || e.name == ".ir_packs" || e.name == ".ir-trash" { continue }
-        let full = std.path.join(dir, e.name)
+        if e.name == "__pycache__" || e.name == ".ir_packs" || e.name == ".ir-trash" || e.name == "include" {
+            continue
+        }
+        if e.name.ends_with(".dist-info") || e.name.ends_with(".egg-info") {
+            continue
+        }
         match e.kind {
-            std.sys.FileKind.Dir => collect_native_files(full, mut out)
+            std.sys.FileKind.Dir => {
+                let full = std.path.join(dir, e.name)
+                collect_native_files(full, mut out)
+            }
             std.sys.FileKind.File => {
-                if e.name.ends_with(".so") || e.name.contains(".so.") || e.name.ends_with(".pyd") || e.name.ends_with(".dll") || e.name.ends_with(".dylib") {
-                    out.push(full)
+                if ir.core.is_native_binary_filename(e.name) {
+                    out.push(std.path.join(dir, e.name))
                 }
             }
             _ => ()
+        }
+    }
+}
+
+priv fn has_native_header_prefix_file(path: str, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => return false
+    }
+    scratch.clear()
+    let n = std.sys.Fs.read_at(fd, 0u64, 4u64, mut scratch) catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir doctor: close warning (${kind})")
+        }
+    }
+    if n < 4u64 { return false }
+    ir.core.has_native_magic_prefix(scratch.view_of())
+}
+
+priv fn collect_native_bin_executables(venv_dir: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let bin_dir = std.path.join(venv_dir, "bin")
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(bin_dir)
+    let .Some(entries) = entries_o else { return }
+    let hdr_scratch = std.bytes.Bytes.with_capacity(8u64)
+    for e in entries {
+        if e.kind != std.sys.FileKind.File { continue }
+        if e.name.starts_with("activate") || e.name.starts_with("Activate") || e.name.ends_with(".py") {
+            continue
+        }
+        let full = std.path.join(bin_dir, e.name)
+        if has_native_header_prefix_file(full, mut hdr_scratch) {
+            out.push(full)
+        }
+    }
+}
+
+priv fn scan_one_binary_fast(
+    bp: str,
+    host: ir.core.HostAbi,
+    deep: bool,
+) -> Option<ir.core.BinarySummary> needs { std.sys.Fs, std.sys.Stdio } {
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(bp))
+    match move map_res {
+        .Ok(map) => {
+            let sum = ir.core.scan_native_binary(bp, map.view_of(), host, deep)
+            map.close() catch {
+                std.os.Errno { code } => {
+                    err_str("ir doctor: unmap warning (errno=${code})")
+                }
+            }
+            .Some(sum)
+        }
+        .Err(_) => {
+            let bytes_o: Option<Vec<u8>> = try std.sys.Fs.read(bp)
+            if bytes_o is .Some(b) {
+                .Some(ir.core.scan_native_binary(bp, b.view_of(), host, deep))
+            } else {
+                .None
+            }
         }
     }
 }
@@ -33,17 +118,15 @@ pub fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
         x86_isa_level: xlvl.to_u64()
     }
 
-    let info_o: Option<PythonInfo> = try probe_python_cached(.None, cache_dir)
-    let sp_dir = if info_o is .Some(info) { venv_site_packages(venv_dir, info) } else { venv_dir.clone() }
-    let bins: Vec<str> = []
+    let sp_dir = find_venv_site_packages_fast(venv_dir, cache_dir)
+    let bins: Vec<str> = Vec.with_capacity(32)
     collect_native_files(sp_dir, mut bins)
+    collect_native_bin_executables(venv_dir, mut bins)
 
-    let summaries: Vec<ir.core.BinarySummary> = []
+    let summaries: Vec<ir.core.BinarySummary> = Vec.with_capacity(bins.len())
     let all_findings: Vec<ir.core.DoctorFinding> = []
     for bp in bins {
-        let bytes_o: Option<Vec<u8>> = try std.sys.Fs.read(bp)
-        if bytes_o is .Some(b) {
-            let sum = ir.core.scan_native_binary(bp, b.view_of(), host, deep)
+        if scan_one_binary_fast(bp, host, deep) is .Some(sum) {
             for f in sum.findings {
                 all_findings.push(f.clone())
             }
@@ -57,15 +140,17 @@ pub fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
 
     let ok_s = if all_findings.len() == 0u64 { "true" } else { "false" }
     if json_mode {
-        out_str("{\"ok\":${ok_s},\"host_glibc\":\"${gmaj}.${gmin}\",\"host_x86_level\":${xlvl},\"scanned\":${bins.len()},\"findings\":${all_findings.len()},\"elapsed_us\":${us},\"issues\":[")
+        let jbuf = std.bytes.Bytes.with_capacity(256u64 + all_findings.len() * 128u64)
+        jbuf.push_str("{\"ok\":${ok_s},\"host_glibc\":\"${gmaj}.${gmin}\",\"host_x86_level\":${xlvl},\"scanned\":${bins.len()},\"findings\":${all_findings.len()},\"elapsed_us\":${us},\"issues\":[")
         let fi: u64 = 0u64
         while fi < all_findings.len() {
             let f = all_findings[fi]
-            if fi > 0u64 { out_str(",") }
-            out_str("{\"kind\":\"${f.kind}\",\"path\":\"${f.path}\",\"detail\":\"${f.detail}\"}")
+            if fi > 0u64 { jbuf.push_str(",") }
+            jbuf.push_str("{\"kind\":\"${f.kind}\",\"path\":\"${f.path}\",\"detail\":\"${f.detail}\"}")
             fi += 1u64
         }
-        out_str("]}\n")
+        jbuf.push_str("]}\n")
+        out_str(jbuf.to_str() ?? "")
     } else {
         out_str("ir doctor: scanned ${bins.len()} native binaries in ${us} us (host glibc ${gmaj}.${gmin}, x86-64-v${xlvl})\n")
         for f in all_findings {

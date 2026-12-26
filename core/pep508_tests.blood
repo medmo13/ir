@@ -15,6 +15,27 @@ priv fn marker_match_budget(m: MarkerExpr, t: MarkerTarget) -> bool {
     marker_matches_target(m, t)
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn parse_marker_fast_budget(raw: [u8]) -> Option<MarkerExpr> {
+    parse_marker_fast(raw)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lex_req_fast_budget(raw: [u8]) -> Option<Pep508ReqSpan> {
+    lex_pep508_req_fast(raw)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn eval_req_fast_budget(req: [u8], ver: [u8], tgt: MarkerTarget, pre: bool) -> Option<bool> {
+    eval_pep508_req_fast(req, ver, tgt, pre)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn arena_and_parse_marker_budget(expr: str) -> MarkerExpr {
+    let ar = new_marker_arena()
+    parse_marker(mut ar, expr)
+}
+
 test "pep508 MarkerExpr core, impl, accel, and extra disjointness (zero alloc)" {
     let arena = new_marker_arena()
     let m_win = parse_marker(mut arena, "sys_platform == 'win32'")
@@ -98,4 +119,85 @@ test "pep508 handles android, ios, 3.13t, and riscv64 without bit overflow" {
     assert marker_match_budget(m, ok1)
     assert marker_match_budget(m, ok2)
     assert !marker_match_budget(m, no)
+}
+
+test "pep508 SWAR 252-bit masks and zero-alloc single-pass requirement/marker lexer" {
+    // Verify SWAR platform and python_minor masks match bit-by-bit construction across all 21x12 slots
+    for p in 0..PLAT_COUNT {
+        let expect_p: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        for py in 0..PY_MINOR_COUNT {
+            expect_p = core_or(expect_p, core_single_bit(p, py))
+        }
+        assert core_mask_for_platform(p) == expect_p
+    }
+    for py in 0..PY_MINOR_COUNT {
+        let expect_py: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        for p in 0..PLAT_COUNT {
+            expect_py = core_or(expect_py, core_single_bit(p, py))
+        }
+        assert core_mask_for_py_minor(py) == expect_py
+    }
+
+    // Zero-alloc parse_marker_fast
+    let .Some(mk_fast) = parse_marker_fast_budget("sys_platform == 'linux' and python_version >= '3.12' and accel == 'cu124'") else {
+        assert false
+        return
+    }
+    let tgt_lin = MarkerTarget { plat: PLAT_LINUX_GLIBC_X64, py_minor: PY_314, impl_bit: IMPL_CPYTHON, accel_bit: ACCEL_CU124, extra_id: 0u32 }
+    let tgt_mac = MarkerTarget { plat: PLAT_MACOS_ARM64, py_minor: PY_314, impl_bit: IMPL_CPYTHON, accel_bit: ACCEL_CU124, extra_id: 0u32 }
+    assert marker_match_budget(mk_fast, tgt_lin)
+    assert !marker_match_budget(mk_fast, tgt_mac)
+    let mk_arena = arena_and_parse_marker_budget("sys_platform == 'linux' and python_version >= '3.12' and accel == 'cu124'")
+    assert mk_arena == mk_fast
+
+    // Zero-alloc single-pass PEP 508 requirement lexer + evaluator
+    let .Some(sp) = lex_req_fast_budget("requests[socks, security] (>=2.28.0,<3.0,!=2.30.0) ; sys_platform == 'linux' and python_version >= '3.12'") else {
+        assert false
+        return
+    }
+    assert sp.name_hi - sp.name_lo == 8u32
+    assert sp.extras_hi > sp.extras_lo
+    assert sp.spec_hi > sp.spec_lo
+    assert sp.marker_hi > sp.marker_lo
+
+    assert eval_req_fast_budget("requests>=2.28,<3.0,!=2.30.0; sys_platform == 'linux' and python_version >= '3.12'", "2.32.3", tgt_lin, false) is .Some(true)
+    assert eval_req_fast_budget("requests>=2.28,<3.0,!=2.30.0; sys_platform == 'linux'", "2.30.0", tgt_lin, false) is .Some(false)
+    assert eval_req_fast_budget("requests>=2.28,<3.0; sys_platform == 'linux'", "2.32.3", tgt_mac, false) is .Some(false)
+
+    // Full typed parser without intermediate token Vec
+    let arena = new_marker_arena()
+    let req = parse_pep508_requirement(mut arena, "PyTorch_CUDA[cu124, dev]>=2.4.0,<3.0; sys_platform == 'linux' and extra == 'dev'")?
+    assert req.norm_name == "pytorch-cuda"
+    assert req.extras.len() == 2
+    assert req.extras[0] == "cu124"
+    assert req.extras[1] == "dev"
+    assert req.marker.extra_id != 0u32
+    assert spec_set_matches(req.specs, parse_version("2.5.1")?, false)
+}
+
+pub fn bench_pep508_marker_parse(mut b: std.perf.Bencher) -> u64 {
+    let arena = new_marker_arena()
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = parse_marker(mut arena, "sys_platform == 'linux' and python_version >= '3.12' and accel == 'cu124'")
+        acc += m.accel & 1u64
+    }
+    acc
+}
+
+pub fn bench_pep508_req_eval_fast(mut b: std.perf.Bencher) -> u64 {
+    let tgt = MarkerTarget {
+        plat: PLAT_LINUX_GLIBC_X64
+        py_minor: PY_314
+        impl_bit: IMPL_CPYTHON
+        accel_bit: ACCEL_CU124
+        extra_id: 0u32
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        if eval_pep508_req_fast("requests>=2.28,<3.0,!=2.30.0; sys_platform == 'linux' and python_version >= '3.12'", "2.32.3", tgt, false) is .Some(true) {
+            acc += 1u64
+        }
+    }
+    acc
 }

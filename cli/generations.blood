@@ -142,6 +142,36 @@ pub fn commit_generation(
     next
 }
 
+priv fn unlink_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn sync_dir_durable(dir: str) needs { std.sys.Fs } fails { CasError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "sync_dir ${dir} failed: ${kind}" }
+    }
+}
+
+priv fn move_aside_if_exists(full: str, trash_dir: str, nonce: u64) -> bool needs { std.sys.Fs } {
+    vfs_move_aside_to_trash(full, trash_dir, nonce) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn read_single_generation(venv_dir: str, num: u64) -> Option<GenerationRecord> needs { std.sys.Fs } {
+    if num == 0u64 { return .None }
+    let p = std.path.join(std.path.join(venv_dir, ".ir/generations"), gen_filename(num))
+    let txt_o: Option<str> = try std.sys.Fs.read_text(p)
+    if txt_o is .Some(txt) {
+        return decode_generation_record(txt)
+    }
+    .None
+}
+
 /// Restores a prior environment generation purely from local CAS (zero network, zero solve).
 pub fn undo_to_generation(
     venv_dir: str,
@@ -149,57 +179,63 @@ pub fn undo_to_generation(
     opt_target: Option<u64>,
     opt_python: Option<str>,
 ) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, IrVfsSys } fails { CasError } {
-    let gens = list_generations(venv_dir)
-    if gens.len() == 0u64 {
-        fail CasError.MissingEntry { path: std.path.join(venv_dir, ".ir/generations") }
-    }
     let cur_n = current_generation_num(venv_dir)
-    let target_n: u64 = if opt_target is .Some(t) {
-        t
+
+    // Fast-path: direct O(1) read of target `.irg` without scanning/parsing all generations.
+    let direct_target: Option<GenerationRecord> = if opt_target is .Some(t) {
+        read_single_generation(venv_dir, t)
+    } else if cur_n >= 2u64 {
+        read_single_generation(venv_dir, cur_n - 1u64)
     } else {
-        // Default: previous generation strictly below `cur_n`.
-        let found: u64 = 0u64
-        for g in gens {
-            if g.num < cur_n { found = g.num }
-        }
-        if found == 0u64 {
-            fail CasError.MissingEntry { path: "no earlier generation before gen-${cur_n}" }
-        }
-        found
+        .None
     }
 
-    let found_o: Option<GenerationRecord> = .None
-    for g in gens {
-        if g.num == target_n {
-            found_o = .Some(g.clone())
+    let (target_n, target): (u64, GenerationRecord) = if direct_target is .Some(rec) {
+        (rec.num, rec)
+    } else {
+        let gens = list_generations(venv_dir)
+        if gens.len() == 0u64 {
+            fail CasError.MissingEntry { path: std.path.join(venv_dir, ".ir/generations") }
         }
-    }
-    let .Some(target) = found_o else {
-        fail CasError.MissingEntry { path: "gen-${target_n}" }
+        let tn: u64 = if opt_target is .Some(t) {
+            t
+        } else {
+            let found: u64 = 0u64
+            for g in gens {
+                if g.num < cur_n { found = g.num }
+            }
+            if found == 0u64 {
+                fail CasError.MissingEntry { path: "no earlier generation before gen-${cur_n}" }
+            }
+            found
+        }
+        let found_o: Option<GenerationRecord> = .None
+        for g in gens {
+            if g.num == tn {
+                found_o = .Some(g.clone())
+            }
+        }
+        let .Some(t_rec) = found_o else {
+            fail CasError.MissingEntry { path: "gen-${tn}" }
+        }
+        (tn, t_rec)
     }
 
     let info = probe_python_cached(opt_python, cache_dir)?
     let sp_dir = venv_site_packages(venv_dir, info)
-    let trash_dir = std.path.join(venv_dir, ".ir-trash")
     let caps = probe_fs_caps(sp_dir)
     let cas_cfg = CasConfig {
         max_links_cap: caps.max_links_cap
         prefer_reflink: caps.mode == StorageMode.Reflink
     }
 
-    // Move current site-packages files not in target gen aside to `.ir-trash`.
-    let keep: Set<str> = Set.new()
-    for f in target.files {
-        let _ = keep.insert(f.clone())
-    }
-    let nonce = std.perf.now_ns()
     if target.mode == "irpack-merged" {
         let packs_dir = std.path.join(sp_dir, ".ir_packs")
         std.sys.Fs.make_dir_all(packs_dir) catch {
             std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir packs failed: ${kind}" }
         }
         // Relink cached merged pack + hybrid files from CAS manifests.
-        let manifests: Vec<WheelManifest> = []
+        let manifests: Vec<WheelManifest> = Vec.with_capacity(target.wheel_hexes.len())
         for whex in target.wheel_hexes {
             let mpath = cas_wheel_manifest_path(cache_dir, whex)
             let mb = std.sys.Fs.read(mpath) catch {
@@ -211,7 +247,7 @@ pub fn undo_to_generation(
         let pkey = compute_env_irpack_key(manifests.view_of(), info, false)
         let pcas = cas_irpack_path(cache_dir, bytes32_to_hex(pkey))
         let pdst = std.path.join(packs_dir, "env.irpack")
-        let _ = try std.sys.Fs.remove(pdst)
+        let _ = unlink_if_exists(pdst)
         let rc = vfs_link_or_clone(pcas, pdst, cas_cfg.prefer_reflink)
         if rc != 0i32 && rc != 1i32 {
             let raw = std.sys.Fs.read(pcas) catch {
@@ -221,15 +257,20 @@ pub fn undo_to_generation(
                 std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write irpack failed: ${kind}" }
             }
         }
-        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(packs_dir))
+        sync_dir_durable(packs_dir)?
     } else {
         // Hardlink/reflink mode: prune stale files from current gen and relink target wheel blobs.
-        for g in gens {
-            if g.num == cur_n {
-                for old_f in g.files {
-                    if !keep.contains(old_f) {
-                        let full = std.path.join(sp_dir, old_f)
-                        let _ = try vfs_move_aside_to_trash(full, trash_dir, nonce)
+        let trash_dir = std.path.join(venv_dir, ".ir-trash")
+        let keep: Set<str> = Set.new()
+        for f in target.files {
+            let _ = keep.insert(f.clone())
+        }
+        let nonce = std.perf.now_ns()
+        if read_single_generation(venv_dir, cur_n) is .Some(cur_rec) {
+            for old_f in cur_rec.files {
+                if !keep.contains(old_f) {
+                    let full = std.path.join(sp_dir, old_f)
+                    if move_aside_if_exists(full, trash_dir, nonce) {
                         nonce += 1u64
                     }
                 }
@@ -252,7 +293,7 @@ pub fn undo_to_generation(
             }
         }
         for d in seen_dirs.items_view() {
-            let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))
+            sync_dir_durable(d)?
         }
     }
 

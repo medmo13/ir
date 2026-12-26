@@ -5,6 +5,11 @@ priv fn verify_lock_budget(data: [u8], py_hash: [u8; 32], chk: bool) -> LockSumm
     verify_lock_bin_bytes(data, py_hash, chk)?
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_lock_fast_budget(data: [u8], py_hash: [u8]) -> LockSummary fails { LockError } {
+    verify_lock_bin_fast(data, py_hash)?
+}
+
 test "lockfile round-trips uv.lock TOML 1.0 and verifies .ir/lock.bin with zero allocs" {
     let sample = """
 version = 1
@@ -56,9 +61,155 @@ source = { registry = "https://pypi.org/simple" }
     let sum_fast = verify_lock_budget(bin.view_of(), py_hash, false)?
     assert sum_fast.pkg_count == 4u32
 
+    // O(1) header + footer witness check (zero heap allocs) + full decode_lock_bin roundtrip
+    let sum_o1 = verify_lock_fast_budget(bin.view_of(), py_hash)?
+    assert sum_o1.pkg_count == 4u32
+    assert sum_o1.edge_count == 3u32
+    assert sum_o1.pyproject_match
+    assert sum_o1.checksum_ok
+
+    let dec = decode_lock_bin(bin.view_of())?
+    assert dec.packages.len() == 4
+    assert dec.packages[0].norm_name == "requests"
+    assert dec.packages[0].deps.len() == 3
+
     // Detect single-bit tamper in payload
     let bad = bin
     let bad_view = bad.slice_mut(0, bad.len())
     bad_view[10] = bad_view[10] ^ 1u8
     assert (try verify_lock_bin_bytes(bad.view_of(), py_hash, true)).is_err()
+    assert (try verify_lock_bin_fast(bad.view_of(), py_hash)).is_err()
+}
+
+test "lockfile byte-slice scanner handles git '#' fragments, array extras, subtables, and rejects bad TOML" {
+    let tricky = """
+version = 1
+revision = 5
+requires-python = ">=3.11, <3.15"
+
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # inline comment
+
+[[package]]
+name = "Py_Pkg.One"
+version = "2.1.0rc1"
+source = { git = "https://github.com/org/repo.git?rev=abc#abc123", registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/p.tar.gz", hash = "sha256:deadbeef", size = 1024 }
+dependencies = [
+    { name = "httpx", extra = ["socks", "http2"] },
+    { name = "psutil", version = "8.0.0", source = { git = "https://example.com/a.git#frag" }, marker = "sys_platform == \\"linux\\"" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/w1.whl", hash = "sha256:1111", size = 99999 },
+    { url = "https://files.pythonhosted.org/w2.whl", hash = "sha256:2222", size = 88888 },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
+]
+
+[[package]]
+name = "httpx"
+version = "0.28.1"
+
+[[package]]
+name = "psutil"
+version = "8.0.0"
+"""
+    let g = parse_uv_lock_bytes(tricky)?
+    assert g.version == 1u32
+    assert g.requires_python == ">=3.11, <3.15"
+    assert g.packages.len() == 3
+    assert g.packages[0].norm_name == "py-pkg-one"
+    assert g.packages[0].sdist_hash == "sha256:deadbeef"
+    assert g.packages[0].deps.len() == 2
+    assert g.packages[0].deps[0].extra == ""
+    assert g.packages[0].deps[1].marker == "sys_platform == \"linux\""
+
+    assert (try parse_uv_lock_bytes("[[package]\nname = \"broken\"\n")).is_err()
+    assert (try parse_uv_lock_bytes("[[package]]\nname = \"unclosed\n")).is_err()
+    assert (try parse_uv_lock_bytes("[[package]]\ndependencies = [{ name = \"a\" ]\n")).is_err()
+    assert (try parse_uv_lock_bytes("[[package]]\nwheels = [{ url = \"a\" ]\n")).is_err()
+}
+
+pub fn bench_uv_lock_parse(mut b: std.perf.Bencher) -> u64 {
+    let doc = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "charset-normalizer" },
+    { name = "urllib3", marker = "sys_platform == 'linux'" },
+    { name = "certifi" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/cd/requests-2.32.3-py3-none-any.whl", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", size = 64928 },
+    { url = "https://files.pythonhosted.org/packages/ef/01/requests-2.32.3-cp314-manylinux_x86_64.whl", hash = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", size = 71200 },
+]
+
+[[package]]
+name = "charset-normalizer"
+version = "3.4.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "urllib3"
+version = "2.2.3"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "certifi"
+version = "2024.8.30"
+source = { registry = "https://pypi.org/simple" }
+"""
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try parse_uv_lock_bytes(doc)) is .Ok(g) {
+            acc += g.packages.len()
+        }
+    }
+    acc
+}
+
+pub fn bench_lock_verify_fast_100p(mut b: std.perf.Bencher) -> u64 {
+    let pkgs: Vec<LockPackage> = Vec.with_capacity(100)
+    let pi: u64 = 0u64
+    while pi < 100u64 {
+        let deps: Vec<LockDep> = []
+        if pi + 1u64 < 100u64 {
+            deps.push(LockDep { name: "p${pi + 1u64}", norm_name: "p${pi + 1u64}", extra: "", marker: "" })
+        }
+        if pi + 2u64 < 100u64 {
+            deps.push(LockDep { name: "p${pi + 2u64}", norm_name: "p${pi + 2u64}", extra: "", marker: "" })
+        }
+        if pi + 3u64 < 100u64 {
+            deps.push(LockDep { name: "p${pi + 3u64}", norm_name: "p${pi + 3u64}", extra: "", marker: "" })
+        }
+        pkgs.push(LockPackage {
+            name: "p${pi}"
+            norm_name: "p${pi}"
+            version_raw: "1.2.3"
+            version_packed: parse_packed_fast("1.2.3").unwrap_or(0u64)
+            source_registry: "https://pypi.org/simple"
+            sdist_hash: ""
+            deps
+        })
+        pi += 1u64
+    }
+    let lg = LockGraph { version: 1u32, requires_python: ">=3.11", packages: pkgs }
+    let pyh = std.hash.blake3("[project]\nname = \"bench100\"\n")
+    let lbin = encode_lock_bin(lg, pyh, 0u64)
+    let lview = lbin.view_of()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try verify_lock_bin_fast(lview, pyh)) is .Ok(s) {
+            acc += s.pkg_count.to_u64()
+        }
+    }
+    acc
 }

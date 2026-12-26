@@ -1,4 +1,5 @@
-/// Tests for canonical `IRPACK01` v1 codec, CRC32 collisions, and zero-alloc `@budget` lookups.
+/// Tests for canonical `IRPACK01` v1 codec, CRC32 collisions, intrusive child links,
+/// canonical relpath bitflags, and zero-alloc `@budget` lookups.
 namespace ir.core
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -47,7 +48,7 @@ priv fn build_sample_irpack(page_shift: u32) -> Vec<u8> {
         }
         IrPackModuleInput {
             fullname: "buckeroo"
-            relpath: "buckeroo.py"
+            relpath: "custom_dir/buckeroo_alt.py"
             code_bytes: [0x03u8, 0x04, 0x05]
             src_bytes: std.bytes.of_str("TAG = 'buckeroo'\n")
             is_pkg: false
@@ -88,6 +89,7 @@ test "irpack01 roundtrip preserves 4KiB and 64KiB alignment and metadata flags" 
     assert (h12.flags & IRPACK_FLAG_HAS_SRC) != 0u32
     assert (h12.flags & IRPACK_FLAG_HAS_DIST) != 0u32
     assert (h12.flags & IRPACK_FLAG_ENV_MERGED) != 0u32
+    assert (h12.flags & IRPACK_FLAG_CHILD_LINKS) != 0u32
     assert h12.mod_cnt == 4u64
 
     let p16 = build_sample_irpack(16u32)
@@ -100,13 +102,23 @@ test "irpack01 roundtrip preserves 4KiB and 64KiB alignment and metadata flags" 
     if hit_o is .Some(hit) {
         assert (hit.entry_flags & IRPACK_MOD_IS_PKG) != 0u16
         assert (hit.entry_flags & IRPACK_MOD_HAS_DISK_DIR) != 0u16
+        assert (hit.entry_flags & IRPACK_MOD_STD_RELPATH) != 0u16
         assert hit.code_len == 6u64
         assert hit.src_len == 11u64
     }
+
+    // Verify intrusive child link from package `alpha` (aux_idx=0) points to `alpha.sub` slot.
+    let aux_base = h12.table_off + h12.slot_cnt.to_u64() * IRPACK_SLOT_LEN
+    let first_child_p1 = std.bytes.load_u16_le(p12.view_of(), aux_base + 20u64)
+    assert first_child_p1 > 0u16
+    let child_soff = h12.table_off + (first_child_p1.to_u64() - 1u64) * IRPACK_SLOT_LEN
+    let child_h = std.bytes.load_u32_le(p12.view_of(), child_soff)
+    assert child_h == irpack_hash_name("alpha.sub")
+
     assert irpack_lookup(p12.view_of(), h12, "nonexistent") is .None
 }
 
-test "irpack01 open-addressing disambiguates colliding crc32 module names" {
+test "irpack01 open-addressing disambiguates colliding crc32 module names and custom relpath" {
     assert irpack_hash_name("plumless") == irpack_hash_name("buckeroo")
     let pack = build_sample_irpack(12u32)
     let hdr = (try parse_irpack_header(pack.view_of())).unwrap_or(IrPackHeader {
@@ -120,6 +132,8 @@ test "irpack01 open-addressing disambiguates colliding crc32 module names" {
     if a is .Some(ha) && b is .Some(hb) {
         assert ha.code_len == 2u64
         assert hb.code_len == 3u64
+        assert (ha.entry_flags & IRPACK_MOD_STD_RELPATH) != 0u16
+        assert (hb.entry_flags & IRPACK_MOD_STD_RELPATH) == 0u16
         assert pack[ha.code_abs_off] == 0x01u8
         assert pack[hb.code_abs_off] == 0x03u8
     }

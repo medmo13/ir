@@ -38,14 +38,29 @@ pub fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
     let pv_path = std.path.join(dir, ".python-version")
-    let _ = try std.sys.Fs.write_atomic(pv_path, std.bytes.of_str("${pyver}\n").view_of())
+    std.sys.Fs.write_atomic(pv_path, "${pyver}\n") catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir init: write .python-version failed (${kind})")
+            return 1u8
+        }
+    }
     let main_path = std.path.join(dir, "main.py")
     if !(try std.sys.Fs.exists(main_path)).unwrap_or(false) {
-        let _ = try std.sys.Fs.write_atomic(main_path, std.bytes.of_str("def main():\n    print(\"Hello from ${name}!\")\n\nif __name__ == \"__main__\":\n    main()\n").view_of())
+        std.sys.Fs.write_atomic(main_path, "def main():\n    print(\"Hello from ${name}!\")\n\nif __name__ == \"__main__\":\n    main()\n") catch {
+            std.sys.IoError { kind, .. } => {
+                err_str("ir init: write main.py failed (${kind})")
+                return 1u8
+            }
+        }
     }
     let gi_path = std.path.join(dir, ".gitignore")
     if !(try std.sys.Fs.exists(gi_path)).unwrap_or(false) {
-        let _ = try std.sys.Fs.write_atomic(gi_path, std.bytes.of_str(".venv/\n.ir/\n__pycache__/\n").view_of())
+        std.sys.Fs.write_atomic(gi_path, ".venv/\n.ir/\n__pycache__/\n") catch {
+            std.sys.IoError { kind, .. } => {
+                err_str("ir init: write .gitignore failed (${kind})")
+                return 1u8
+            }
+        }
     }
     out_str("Initialized project '${name}' in ${dir}\n")
     0u8
@@ -161,16 +176,25 @@ priv fn resolve_wheels_in_dir(find_dir: str, reqs: [str]) -> Vec<str> needs { st
     picked
 }
 
+priv fn try_write_ir_stamp(ir_dir: str, stamp_hex: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(ir_dir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Fs.write_atomic(std.path.join(ir_dir, "ir-stamp"), "${stamp_hex}\n") catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
 pub fn write_ir_stamp(venv_dir: str, project_dir: str) needs { std.sys.Fs } {
     let py_b = (try std.sys.Fs.read(std.path.join(project_dir, "pyproject.toml"))).unwrap_or([])
     let lk_b = (try std.sys.Fs.read(std.path.join(project_dir, ".ir/lock.bin"))).unwrap_or([])
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(64u64)
     buf.push_bytes(std.hash.blake3(py_b.view_of()))
     buf.push_bytes(std.hash.blake3(lk_b.view_of()))
     let stamp_hex = bytes32_to_hex(std.hash.blake3(buf.view_of()))
     let ir_dir = std.path.join(venv_dir, ".ir")
-    let _ = try std.sys.Fs.make_dir_all(ir_dir)
-    let _ = try std.sys.Fs.write_atomic(std.path.join(ir_dir, "ir-stamp"), std.bytes.of_str("${stamp_hex}\n").view_of())
+    let _ = try_write_ir_stamp(ir_dir, stamp_hex)
 }
 
 pub fn is_ir_stamp_fresh(venv_dir: str, project_dir: str) -> bool needs { std.sys.Fs } {
@@ -387,7 +411,11 @@ pub fn cmd_pip(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } 
         let offline = has_flag(args, "--offline") || has_flag(args, "--no-index")
         let req_hashes = has_flag(args, "--require-hashes")
         let want_delta = has_flag(args, "--delta")
-        let _ = ir.core.can_use_range_delta(want_delta, req_hashes, false)
+        let _ = ir.core.allow_range_delta(ir.core.RangeDeltaPolicy {
+            opt_in_delta: want_delta
+            require_hashes: req_hashes
+            verify_attestations: false
+        })
 
         let whls: Vec<str> = []
         let specs: Vec<str> = []
@@ -439,7 +467,12 @@ pub fn cmd_pip(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } 
                     }
                     if best_s >= 0i64 {
                         let wf = idx_files[best_i]
-                        let wp = fetch_wheel_verified(wf.url, wf.filename, wf.sha256_hex, cache_dir) catch {
+                        let wp = fetch_wheel_verified(WheelVerifyRequest {
+                            url: wf.url.clone()
+                            filename: wf.filename.clone()
+                            expected_sha256_hex: wf.sha256_hex.clone()
+                            cache_dir: cache_dir.clone()
+                        }) catch {
                             e => { err_str("ir pip install wheel ${wf.filename}: ${e}"); return 1u8 }
                         }
                         whls.push(wp)
@@ -483,7 +516,14 @@ pub fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         return 0u8
     }
     if sub == "clean" {
-        let _ = try std.sys.Fs.remove_tree(cache_dir)
+        std.sys.Fs.remove_tree(cache_dir) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.NotFound {
+                    err_str("ir cache clean failed (${kind})")
+                    return 1u8
+                }
+            }
+        }
         out_str("Cleaned ${cache_dir}\n")
         return 0u8
     }

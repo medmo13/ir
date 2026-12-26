@@ -202,56 +202,74 @@ priv fn trim_bounds(raw: [u8]) -> (u64, u64) {
     (lo, hi)
 }
 
-/// Zero-allocation fast parser returning `.Some(packed_u64)` whenever `raw` is a valid
-/// PEP 440 version without `+local` that fits within the 64-bit packed representation.
-/// Returns `.None` on invalid syntax OR overflow/local (caller falls back to `parse_version`).
-pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
-    let (lo, hi) = trim_bounds(raw)
-    if lo >= hi { return .None }
-    let i = lo
-    if raw[i] == 'v' || raw[i] == 'V' { i += 1 }
-    if i >= hi || !is_digit(raw[i]) { return .None }
-
-    // First number (could be epoch before '!' or r0)
-    let first: u64 = 0
-    while i < hi && is_digit(raw[i]) {
-        let d = (raw[i] - '0').to_u64()
-        if first > 4095u64 { return .None }
-        first = first * 10u64 + d
-        if first > 4095u64 { return .None }
-        i += 1
+/// Internal zero-allocation packed parser that also outputs `(packed, seg_count, epoch, r0, r1, r2, r3)`.
+@inline(always)
+@overflow(wrap)
+priv fn parse_packed_detail(raw: [u8]) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    let rlen = raw.len
+    if rlen == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = rlen
+    if raw[0] <= ' ' || raw[rlen - 1u64] <= ' ' {
+        while lo < hi && is_ws(raw[lo]) { lo += 1u64 }
+        while hi > lo && is_ws(raw[hi - 1u64]) { hi -= 1u64 }
+        if lo >= hi { return .None }
     }
-    let epoch: u64 = 0
-    let r0: u64 = 0
-    let r1: u64 = 0
-    let r2: u64 = 0
-    let r3: u64 = 0
-    let seg_count: u64 = 0
-    if i < hi && raw[i] == '!' {
+    let s = raw[lo..hi]
+    let n = s.len
+    let i: u64 = 0u64
+    if (s[0] | 32u8) == 'v' {
+        i = 1u64
+        if i >= n { return .None }
+    }
+    let d0 = s[i] - '0'
+    if d0 > 9u8 { return .None }
+    let first = d0.to_u64()
+    i += 1u64
+    while i < n {
+        let d = s[i] - '0'
+        if d > 9u8 { break }
+        first = first * 10u64 + d.to_u64()
+        if first > 4095u64 { return .None }
+        i += 1u64
+    }
+
+    let epoch: u64 = 0u64
+    let r0: u64 = first
+    let r1: u64 = 0u64
+    let r2: u64 = 0u64
+    let r3: u64 = 0u64
+    let seg_count: u64 = 1u64
+
+    if i < n && s[i] == '!' {
         if first > 3u64 { return .None }
         epoch = first
-        i += 1
-        if i >= hi || !is_digit(raw[i]) { return .None }
-        while i < hi && is_digit(raw[i]) {
-            let d = (raw[i] - '0').to_u64()
-            r0 = r0 * 10u64 + d
+        i += 1u64
+        if i >= n { return .None }
+        let dr = s[i] - '0'
+        if dr > 9u8 { return .None }
+        r0 = dr.to_u64()
+        i += 1u64
+        while i < n {
+            let d = s[i] - '0'
+            if d > 9u8 { break }
+            r0 = r0 * 10u64 + d.to_u64()
             if r0 > 4095u64 { return .None }
-            i += 1
+            i += 1u64
         }
-        seg_count = 1u64
-    } else {
-        r0 = first
-        seg_count = 1u64
     }
 
-    while i + 1 < hi && raw[i] == '.' && is_digit(raw[i + 1]) {
-        i += 1
-        let v: u64 = 0
-        while i < hi && is_digit(raw[i]) {
-            let d = (raw[i] - '0').to_u64()
-            v = v * 10u64 + d
+    while i + 1u64 < n && s[i] == '.' {
+        let dn = s[i + 1u64] - '0'
+        if dn > 9u8 { break }
+        let v = dn.to_u64()
+        i += 2u64
+        while i < n {
+            let d = s[i] - '0'
+            if d > 9u8 { break }
+            v = v * 10u64 + d.to_u64()
             if v > 1023u64 { return .None }
-            i += 1
+            i += 1u64
         }
         if seg_count == 1u64 {
             r1 = v
@@ -263,99 +281,151 @@ pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
         } else {
             return .None
         }
-        seg_count += 1
+        seg_count += 1u64
     }
 
-    // Optional pre-release
+    // Ultra-fast exit for pure final releases (e.g. "2.14.3", "1.0", "1!0.1") — ~95% of PyPI
+    if i == n {
+        let pk = (epoch << 62u64)
+            | (r0 << 50u64)
+            | (r1 << 40u64)
+            | (r2 << 30u64)
+            | (r3 << 24u64)
+            | (4u64 << 21u64)
+            | (1u64 << 7u64)
+        return .Some((pk, seg_count, epoch, r0, r1, r2, r3))
+    }
+
+    // Optional pre-release: O(1) dispatch on first lowercase letter
     let pre_tag: u8 = PRE_FINAL
-    let pre_n: u64 = 0
+    let pre_n: u64 = 0u64
     let p0 = i
-    if p0 < hi && (raw[p0] == '.' || raw[p0] == '-' || raw[p0] == '_') { p0 += 1 }
-    if p0 < hi && is_alpha(raw[p0]) {
-        let matched: u8 = 255u8
-        let next_i = p0
-        if match_word_ci(raw, p0, "alpha") {
-            matched = PRE_ALPHA
-            next_i = p0 + 5
-        } else if match_word_ci(raw, p0, "beta") {
-            matched = PRE_BETA
-            next_i = p0 + 4
-        } else if match_word_ci(raw, p0, "preview") {
-            matched = PRE_RC
-            next_i = p0 + 7
-        } else if match_word_ci(raw, p0, "pre") {
-            matched = PRE_RC
-            next_i = p0 + 3
-        } else if match_word_ci(raw, p0, "rc") {
-            matched = PRE_RC
-            next_i = p0 + 2
-        } else if lower_b(raw[p0]) == 'a' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
-            matched = PRE_ALPHA
-            next_i = p0 + 1
-        } else if lower_b(raw[p0]) == 'b' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
-            matched = PRE_BETA
-            next_i = p0 + 1
-        } else if lower_b(raw[p0]) == 'c' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
-            matched = PRE_RC
-            next_i = p0 + 1
-        }
-        if matched != 255u8 {
-            pre_tag = matched
-            i = next_i
-            if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
-            if i < hi && is_digit(raw[i]) {
-                let n: u64 = 0
-                while i < hi && is_digit(raw[i]) {
-                    n = n * 10u64 + (raw[i] - '0').to_u64()
-                    if n > 127u64 { return .None }
-                    i += 1
+    if s[p0] == '.' || s[p0] == '-' || s[p0] == '_' { p0 += 1u64 }
+    if p0 < n {
+        let c0 = s[p0] | 32u8
+        if c0 >= 'a' && c0 <= 'z' {
+            let matched: u8 = 255u8
+            let next_i = p0
+            if c0 == 'a' {
+                if p0 + 1u64 >= n || !is_alpha(s[p0 + 1u64]) {
+                    matched = PRE_ALPHA
+                    next_i = p0 + 1u64
+                } else if p0 + 5u64 <= n && (s[p0 + 1u64] | 32u8) == 'l' && (s[p0 + 2u64] | 32u8) == 'p' && (s[p0 + 3u64] | 32u8) == 'h' && (s[p0 + 4u64] | 32u8) == 'a' {
+                    matched = PRE_ALPHA
+                    next_i = p0 + 5u64
                 }
-                pre_n = n
+            } else if c0 == 'b' {
+                if p0 + 1u64 >= n || !is_alpha(s[p0 + 1u64]) {
+                    matched = PRE_BETA
+                    next_i = p0 + 1u64
+                } else if p0 + 4u64 <= n && (s[p0 + 1u64] | 32u8) == 'e' && (s[p0 + 2u64] | 32u8) == 't' && (s[p0 + 3u64] | 32u8) == 'a' {
+                    matched = PRE_BETA
+                    next_i = p0 + 4u64
+                }
+            } else if c0 == 'c' {
+                if p0 + 1u64 >= n || !is_alpha(s[p0 + 1u64]) {
+                    matched = PRE_RC
+                    next_i = p0 + 1u64
+                }
+            } else if c0 == 'r' {
+                if p0 + 2u64 <= n && (s[p0 + 1u64] | 32u8) == 'c' && (p0 + 2u64 >= n || !is_alpha(s[p0 + 2u64])) {
+                    matched = PRE_RC
+                    next_i = p0 + 2u64
+                }
+            } else if c0 == 'p' {
+                if p0 + 7u64 <= n && (s[p0 + 1u64] | 32u8) == 'r' && (s[p0 + 2u64] | 32u8) == 'e' && (s[p0 + 3u64] | 32u8) == 'v' && (s[p0 + 4u64] | 32u8) == 'i' && (s[p0 + 5u64] | 32u8) == 'e' && (s[p0 + 6u64] | 32u8) == 'w' {
+                    matched = PRE_RC
+                    next_i = p0 + 7u64
+                } else if p0 + 3u64 <= n && (s[p0 + 1u64] | 32u8) == 'r' && (s[p0 + 2u64] | 32u8) == 'e' && (p0 + 3u64 >= n || !is_alpha(s[p0 + 3u64])) {
+                    matched = PRE_RC
+                    next_i = p0 + 3u64
+                }
+            }
+            if matched != 255u8 {
+                pre_tag = matched
+                i = next_i
+                if i < n && (s[i] == '.' || s[i] == '-' || s[i] == '_') { i += 1u64 }
+                if i < n {
+                    let dp = s[i] - '0'
+                    if dp <= 9u8 {
+                        let pv = dp.to_u64()
+                        i += 1u64
+                        while i < n {
+                            let d = s[i] - '0'
+                            if d > 9u8 { break }
+                            pv = pv * 10u64 + d.to_u64()
+                            if pv > 127u64 { return .None }
+                            i += 1u64
+                        }
+                        pre_n = pv
+                    }
+                }
+                if i == n {
+                    let pk = pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, false, 0u64, false, 0u64)
+                    return .Some((pk, seg_count, epoch, r0, r1, r2, r3))
+                }
             }
         }
     }
 
     // Optional post-release
     let has_post = false
-    let post_n: u64 = 0
-    if i < hi {
-        if raw[i] == '-' && i + 1 < hi && is_digit(raw[i + 1]) {
+    let post_n: u64 = 0u64
+    if i < n {
+        if s[i] == '-' && i + 1u64 < n && (s[i + 1u64] - '0') <= 9u8 {
             has_post = true
-            i += 1
-            let n: u64 = 0
-            while i < hi && is_digit(raw[i]) {
-                n = n * 10u64 + (raw[i] - '0').to_u64()
-                if n > 31u64 { return .None }
-                i += 1
+            i += 1u64
+            let pv: u64 = 0u64
+            while i < n {
+                let d = s[i] - '0'
+                if d > 9u8 { break }
+                pv = pv * 10u64 + d.to_u64()
+                if pv > 31u64 { return .None }
+                i += 1u64
             }
-            post_n = n
+            post_n = pv
         } else {
             let q0 = i
-            if q0 < hi && (raw[q0] == '.' || raw[q0] == '-' || raw[q0] == '_') { q0 += 1 }
-            let pmatched = false
-            let qn = q0
-            if match_word_ci(raw, q0, "post") {
-                pmatched = true
-                qn = q0 + 4
-            } else if match_word_ci(raw, q0, "rev") {
-                pmatched = true
-                qn = q0 + 3
-            } else if q0 < hi && lower_b(raw[q0]) == 'r' && (q0 + 1 >= hi || !is_alpha(raw[q0 + 1])) {
-                pmatched = true
-                qn = q0 + 1
-            }
-            if pmatched {
-                has_post = true
-                i = qn
-                if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
-                if i < hi && is_digit(raw[i]) {
-                    let n: u64 = 0
-                    while i < hi && is_digit(raw[i]) {
-                        n = n * 10u64 + (raw[i] - '0').to_u64()
-                        if n > 31u64 { return .None }
-                        i += 1
+            if s[q0] == '.' || s[q0] == '-' || s[q0] == '_' { q0 += 1u64 }
+            if q0 < n {
+                let qc = s[q0] | 32u8
+                let pmatched = false
+                let qn = q0
+                if qc == 'p' && q0 + 4u64 <= n && (s[q0 + 1u64] | 32u8) == 'o' && (s[q0 + 2u64] | 32u8) == 's' && (s[q0 + 3u64] | 32u8) == 't' {
+                    pmatched = true
+                    qn = q0 + 4u64
+                } else if qc == 'r' {
+                    if q0 + 3u64 <= n && (s[q0 + 1u64] | 32u8) == 'e' && (s[q0 + 2u64] | 32u8) == 'v' {
+                        pmatched = true
+                        qn = q0 + 3u64
+                    } else if q0 + 1u64 >= n || !is_alpha(s[q0 + 1u64]) {
+                        pmatched = true
+                        qn = q0 + 1u64
                     }
-                    post_n = n
+                }
+                if pmatched {
+                    has_post = true
+                    i = qn
+                    if i < n && (s[i] == '.' || s[i] == '-' || s[i] == '_') { i += 1u64 }
+                    if i < n {
+                        let dp = s[i] - '0'
+                        if dp <= 9u8 {
+                            let pv = dp.to_u64()
+                            i += 1u64
+                            while i < n {
+                                let d = s[i] - '0'
+                                if d > 9u8 { break }
+                                pv = pv * 10u64 + d.to_u64()
+                                if pv > 31u64 { return .None }
+                                i += 1u64
+                            }
+                            post_n = pv
+                        }
+                    }
+                    if i == n {
+                        let pk = pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, true, post_n, false, 0u64)
+                        return .Some((pk, seg_count, epoch, r0, r1, r2, r3))
+                    }
                 }
             }
         }
@@ -363,22 +433,28 @@ pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
 
     // Optional dev-release
     let has_dev = false
-    let dev_n: u64 = 0
-    if i < hi {
+    let dev_n: u64 = 0u64
+    if i < n {
         let d0 = i
-        if d0 < hi && (raw[d0] == '.' || raw[d0] == '-' || raw[d0] == '_') { d0 += 1 }
-        if match_word_ci(raw, d0, "dev") {
+        if s[d0] == '.' || s[d0] == '-' || s[d0] == '_' { d0 += 1u64 }
+        if d0 + 3u64 <= n && (s[d0] | 32u8) == 'd' && (s[d0 + 1u64] | 32u8) == 'e' && (s[d0 + 2u64] | 32u8) == 'v' {
             has_dev = true
-            i = d0 + 3
-            if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
-            if i < hi && is_digit(raw[i]) {
-                let n: u64 = 0
-                while i < hi && is_digit(raw[i]) {
-                    n = n * 10u64 + (raw[i] - '0').to_u64()
-                    if n > 127u64 { return .None }
-                    i += 1
+            i = d0 + 3u64
+            if i < n && (s[i] == '.' || s[i] == '-' || s[i] == '_') { i += 1u64 }
+            if i < n {
+                let dp = s[i] - '0'
+                if dp <= 9u8 {
+                    let dv = dp.to_u64()
+                    i += 1u64
+                    while i < n {
+                        let d = s[i] - '0'
+                        if d > 9u8 { break }
+                        dv = dv * 10u64 + d.to_u64()
+                        if dv > 127u64 { return .None }
+                        i += 1u64
+                    }
+                    dev_n = dv
                 }
-                dev_n = n
             }
             if pre_tag == PRE_FINAL && !has_post {
                 pre_tag = PRE_DEV_ONLY
@@ -386,10 +462,29 @@ pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
         }
     }
 
-    if i != hi {
+    if i != n {
         return .None
     }
-    .Some(pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, has_post, post_n, has_dev, dev_n))
+    let pk = pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, has_post, post_n, has_dev, dev_n)
+    .Some((pk, seg_count, epoch, r0, r1, r2, r3))
+}
+
+/// Zero-allocation fast parser returning `.Some(packed_u64)` whenever `raw` is a valid
+/// PEP 440 version without `+local` that fits within the 64-bit packed representation.
+/// Returns `.None` on invalid syntax OR overflow/local (caller falls back to `parse_version`).
+@inline
+pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
+    if parse_packed_detail(raw) is .Some((pk, _, _, _, _, _, _)) {
+        .Some(pk)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when a 64-bit packed PEP 440 key represents a pre-release or dev release.
+@inline
+pub fn packed_is_prerelease(packed: u64) -> bool {
+    (((packed >> 21u64) & 7u64) != 4u64) || (((packed >> 7u64) & 1u64) == 0u64)
 }
 
 priv fn parse_local_segs(raw: [u8], start: u64, hi: u64) -> Vec<LocalSeg> fails { Pep440Error } {
@@ -447,7 +542,7 @@ pub fn parse_version(text: str) -> Pep440Version fails { Pep440Error } {
 
     let (first, after_first) = parse_uint_checked(raw, i)?
     let epoch: u64 = 0
-    let release: Vec<u64> = []
+    let release: Vec<u64> = Vec.with_capacity(3)
     if after_first < raw.len && raw[after_first] == '!' {
         epoch = first
         let (r0, next_i) = parse_uint_checked(raw, after_first + 1)?
@@ -784,27 +879,26 @@ pub fn spec_matches(sp: Pep440Spec, cand: Pep440Version) -> bool {
             if !(ge is .Greater || ge is .Equal) { return false }
             let n = target.release.len()
             if n < 2 { return false }
-            // Upper bound increments segment n - 2
-            let upper_rel: Vec<u64> = []
-            for k in 0..(n - 1) {
-                upper_rel.push(target.release[k])
+            // Zero-allocation public comparison against incremented upper release `target.release[0..n-1]` with `[n-2] + 1`
+            if cand.epoch != target.epoch {
+                return cand.epoch < target.epoch
             }
-            upper_rel[n - 2] = upper_rel[n - 2] + 1u64
-            let upper = Pep440Version {
-                packed: 0u64
-                is_spilled: true
-                epoch: target.epoch
-                release: upper_rel
-                pre_tag: PRE_FINAL
-                pre_n: 0u64
-                has_post: false
-                post_n: 0u64
-                has_dev: false
-                dev_n: 0u64
-                local: []
-                raw: ""
+            let max_len = if cand.release.len() > (n - 1u64) { cand.release.len() } else { n - 1u64 }
+            let k: u64 = 0u64
+            while k < max_len {
+                let ca = if k < cand.release.len() { cand.release[k] } else { 0u64 }
+                let ub = if k < (n - 1u64) {
+                    if k == (n - 2u64) { target.release[k] + 1u64 } else { target.release[k] }
+                } else {
+                    0u64
+                }
+                if ca < ub { return true }
+                if ca > ub { return false }
+                k += 1u64
             }
-            cmp_public(cand, upper) is .Less
+            // Equal release segments to `upper` (which is a final release without post/dev):
+            // cand < upper iff cand is a pre-release or pure dev-release (`pre_tag < PRE_FINAL`)!
+            cand.pre_tag < PRE_FINAL
         }
         .Arbitrary => false
     }
@@ -834,8 +928,7 @@ pub fn spec_set_matches(set: SpecifierSet, cand: Pep440Version, include_pre: boo
     true
 }
 
-priv fn parse_one_spec(item: str) -> Pep440Spec fails { Pep440Error } {
-    let raw_all: [u8] = item
+priv fn parse_one_spec_bytes(raw_all: [u8]) -> Pep440Spec fails { Pep440Error } {
     let (lo, hi) = trim_bounds(raw_all)
     if lo >= hi {
         fail Pep440Error { offset: 0, msg: "empty specifier" }
@@ -896,7 +989,7 @@ priv fn parse_one_spec(item: str) -> Pep440Spec fails { Pep440Error } {
         if has_local(pv) {
             fail Pep440Error { offset: op_len, msg: "wildcard cannot have local version" }
         }
-        let psegs: Vec<u64> = []
+        let psegs: Vec<u64> = Vec.with_capacity(pv.release.len())
         for s in pv.release { psegs.push(s) }
         return Pep440Spec {
             op
@@ -926,18 +1019,169 @@ priv fn parse_one_spec(item: str) -> Pep440Spec fails { Pep440Error } {
 }
 
 pub fn parse_specifiers(text: str) -> SpecifierSet fails { Pep440Error } {
-    let trimmed = text.trim()
-    if trimmed.is_empty() {
+    let raw: [u8] = text
+    let (lo, hi) = trim_bounds(raw)
+    if lo >= hi {
         return empty_spec_set()
     }
-    let out: Vec<Pep440Spec> = []
-    for part in trimmed.split(",") {
-        let p = part.trim()
-        if !p.is_empty() {
-            out.push(parse_one_spec(p)?)
+    let commas: u64 = 1u64
+    let k = lo
+    while k < hi {
+        if raw[k] == ',' { commas += 1u64 }
+        k += 1u64
+    }
+    let out: Vec<Pep440Spec> = Vec.with_capacity(commas)
+    let seg_start = lo
+    let i = lo
+    while i <= hi {
+        if i == hi || raw[i] == ',' {
+            let (slo, shi) = trim_bounds(raw[seg_start..i])
+            if slo < shi {
+                out.push(parse_one_spec_bytes(raw[(seg_start + slo)..(seg_start + shi)])?)
+            }
+            seg_start = i + 1u64
         }
+        i += 1u64
     }
     SpecifierSet { specs: out }
+}
+
+@inline
+priv fn packed_wildcard_mask(seg_count: u64) -> Option<u64> {
+    if seg_count == 1u64 { .Some(0xFFFC_0000_0000_0000u64) }
+    else if seg_count == 2u64 { .Some(0xFFFF_FF00_0000_0000u64) }
+    else if seg_count == 3u64 { .Some(0xFFFF_FFFF_C000_0000u64) }
+    else if seg_count == 4u64 { .Some(0xFFFF_FFFF_FF00_0000u64) }
+    else { .None }
+}
+
+/// Zero-allocation `[u8]` specifier-set evaluator against a pre-packed 64-bit candidate key.
+/// Supports comma-separated `>=`, `<=`, `>`, `<`, `~=`, `==`, `!=`, and `==X.Y.*` / `!=X.Y.*`
+/// directly over `[u8]` slices with `0` heap allocations. Returns `.None` if `spec_raw`
+/// uses `+local`, `===`, spilled segment values, or malformed syntax.
+@overflow(wrap)
+pub fn spec_matches_packed_fast(spec_raw: [u8], cand_packed: u64, include_pre: bool) -> Option<bool> {
+    let (lo, hi) = trim_bounds(spec_raw)
+    if lo >= hi {
+        if !include_pre && packed_is_prerelease(cand_packed) {
+            return .Some(false)
+        }
+        return .Some(true)
+    }
+    let allow_pre = include_pre
+    let all_clauses_ok = true
+    let seg_start = lo
+    let i = lo
+    while i <= hi {
+        if i == hi || spec_raw[i] == ',' {
+            let sub = spec_raw[seg_start..i]
+            let (slo, shi) = trim_bounds(sub)
+            if slo < shi {
+                let cl = sub[slo..shi]
+                let op_code: u8 = 0u8 // 1:==, 2:!=, 3:<=, 4:>=, 5:~=, 6:<, 7:>
+                let op_len: u64 = 0u64
+                if cl.len >= 3u64 && cl[0] == '=' && cl[1] == '=' && cl[2] == '=' {
+                    return .None
+                } else if cl.len >= 2u64 && cl[0] == '=' && cl[1] == '=' {
+                    op_code = 1u8; op_len = 2u64
+                } else if cl.len >= 2u64 && cl[0] == '!' && cl[1] == '=' {
+                    op_code = 2u8; op_len = 2u64
+                } else if cl.len >= 2u64 && cl[0] == '<' && cl[1] == '=' {
+                    op_code = 3u8; op_len = 2u64
+                } else if cl.len >= 2u64 && cl[0] == '>' && cl[1] == '=' {
+                    op_code = 4u8; op_len = 2u64
+                } else if cl.len >= 2u64 && cl[0] == '~' && cl[1] == '=' {
+                    op_code = 5u8; op_len = 2u64
+                } else if cl[0] == '<' {
+                    op_code = 6u8; op_len = 1u64
+                } else if cl[0] == '>' {
+                    op_code = 7u8; op_len = 1u64
+                } else {
+                    return .None
+                }
+                let rest = cl[op_len..cl.len]
+                let (vlo, vhi) = trim_bounds(rest)
+                if vlo >= vhi { return .None }
+                let vb = rest[vlo..vhi]
+
+                if vb.len >= 2u64 && vb[vb.len - 2u64] == '.' && vb[vb.len - 1u64] == '*' {
+                    if op_code != 1u8 && op_code != 2u8 { return .None }
+                    let pfx = vb[0u64..(vb.len - 2u64)]
+                    let .Some((tpk, scnt, _, _, _, _, _)) = parse_packed_detail(pfx) else { return .None }
+                    // Wildcard prefix must be pure release without pre/post/dev
+                    if packed_is_prerelease(tpk) || ((tpk >> 13u64) & 1u64) != 0u64 {
+                        return .None
+                    }
+                    let .Some(wmask) = packed_wildcard_mask(scnt) else { return .None }
+                    let hit = ((cand_packed ^ tpk) & wmask) == 0u64
+                    let ok = if op_code == 1u8 { hit } else { !hit }
+                    if !ok { all_clauses_ok = false }
+                } else {
+                    let .Some((tpk, scnt, ep, r0, r1, r2, _)) = parse_packed_detail(vb) else { return .None }
+                    if op_code != 2u8 && packed_is_prerelease(tpk) {
+                        allow_pre = true
+                    }
+                    if op_code == 1u8 {
+                        if cand_packed != tpk { all_clauses_ok = false }
+                    } else if op_code == 2u8 {
+                        if cand_packed == tpk { all_clauses_ok = false }
+                    } else if op_code == 3u8 {
+                        if cand_packed > tpk { all_clauses_ok = false }
+                    } else if op_code == 4u8 {
+                        if cand_packed < tpk { all_clauses_ok = false }
+                    } else if op_code == 6u8 {
+                        if cand_packed >= tpk { all_clauses_ok = false }
+                    } else if op_code == 7u8 {
+                        if cand_packed <= tpk { all_clauses_ok = false }
+                    } else {
+                        // op_code == 5 (`~=`)
+                        if scnt < 2u64 { return .None }
+                        if cand_packed < tpk {
+                            all_clauses_ok = false
+                        } else {
+                            let ur0 = r0
+                            let ur1 = r1
+                            let ur2 = r2
+                            if scnt == 2u64 {
+                                ur0 += 1u64
+                                ur1 = 0u64
+                                ur2 = 0u64
+                                if ur0 > 4095u64 { return .None }
+                            } else if scnt == 3u64 {
+                                ur1 += 1u64
+                                ur2 = 0u64
+                                if ur1 > 1023u64 { return .None }
+                            } else if scnt == 4u64 {
+                                ur2 += 1u64
+                                if ur2 > 1023u64 { return .None }
+                            } else {
+                                return .None
+                            }
+                            let upk = pack_fields(ep, ur0, ur1, ur2, 0u64, PRE_FINAL, 0u64, false, 0u64, false, 0u64)
+                            if cand_packed >= upk { all_clauses_ok = false }
+                        }
+                    }
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if !all_clauses_ok {
+        return .Some(false)
+    }
+    if !allow_pre && packed_is_prerelease(cand_packed) {
+        return .Some(false)
+    }
+    .Some(true)
+}
+
+/// Zero-allocation `[u8]` specifier-set evaluator taking raw version bytes and specifier bytes.
+/// Returns `.None` if either version or specifier requires `+local` or spilled fallback.
+@inline
+pub fn spec_str_matches_fast(spec_raw: [u8], cand_raw: [u8], include_pre: bool) -> Option<bool> {
+    let .Some(cpk) = parse_packed_fast(cand_raw) else { return .None }
+    spec_matches_packed_fast(spec_raw, cpk, include_pre)
 }
 
 /// Compiles `set` over a sorted version catalog (`catalog[0..N]`) into `out_words`,

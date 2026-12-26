@@ -30,7 +30,7 @@ priv fn flag_val(args: Vec<str>, name: str) -> Option<str> {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_str("ir 0.0.15 (Infrarouge — Blood 0.0.22)\n")
+    out_str("ir 0.0.16 (Infrarouge — Blood 0.0.22)\n")
     out_str("Usage:\n")
     out_str("  ir --version | -V\n")
     out_str("  ir --help | -h\n")
@@ -381,17 +381,165 @@ priv fn cmd_bench_core(iters: u64, json_mode: bool) -> u8 needs { std.sys.Stdio 
     let diamond50_us = (te1 - te0).to_f64() / 1000.0
     if res_e is .Sat(m) { sink += m.len() }
 
+    // 9. PEP 508 full parse + conjunction + target match (ns/op)
+    let p508_it = if iters > 5_000u64 { 5_000u64 } else if iters == 0u64 { 1u64 } else { iters }
+    let tp508_0 = std.perf.now_ns()
+    i = 0u64
+    while i < p508_it {
+        let ar = ir.core.new_marker_arena()
+        let ma = ir.core.parse_marker(mut ar, "sys_platform == 'linux' and python_version >= '3.12'")
+        let mb = ir.core.parse_marker(mut ar, "accel == 'cu124'")
+        let mc = ir.core.marker_and_fast(ma, mb)
+        if ir.core.marker_matches_target(mc, tgt) { sink += 1u64 }
+        i += 1u64
+    }
+    let tp508_1 = std.perf.now_ns()
+    let pep508_ns_per_op = (tp508_1 - tp508_0).to_f64() / p508_it.to_f64()
+
+    // 10. .ir/lock.bin encode + full checksummed decode (100 pkgs, 300 edges)
+    let enc_it = if iters > 500u64 { 500u64 } else if iters == 0u64 { 1u64 } else { iters }
+    let tenc0 = std.perf.now_ns()
+    i = 0u64
+    while i < enc_it {
+        let eb = ir.core.encode_lock_bin(lg, pyh, 0u64)
+        sink += eb.len()
+        i += 1u64
+    }
+    let tenc1 = std.perf.now_ns()
+    let lock_encode_ns_per_op = (tenc1 - tenc0).to_f64() / enc_it.to_f64()
+
+    let dec_it = if iters > 10_000u64 { 10_000u64 } else if iters == 0u64 { 1u64 } else { iters }
+    let tdec0 = std.perf.now_ns()
+    i = 0u64
+    while i < dec_it {
+        if (try ir.core.verify_lock_bin_bytes(lview, pyh, true)) is .Ok(s) {
+            sink += s.pkg_count.to_u64()
+        }
+        i += 1u64
+    }
+    let tdec1 = std.perf.now_ns()
+    let lock_decode_ns_per_op = (tdec1 - tdec0).to_f64() / dec_it.to_f64()
+
+    // 11. Multi-sample Bitset-CDCL solver ns/op (50-pkg diamond backtracking)
+    let slv_it = if iters > 100u64 { 100u64 } else if iters == 0u64 { 1u64 } else { iters }
+    let slv_v1 = (try ir.core.parse_version("1.0.0")).unwrap_or(ir.core.Pep440Version {
+        packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+        pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+        has_dev: false, dev_n: 0u64, local: [], raw: "1.0.0"
+    })
+    let slv_v2 = (try ir.core.parse_version("2.0.0")).unwrap_or(ir.core.Pep440Version {
+        packed: 0u64, is_spilled: false, epoch: 0u64, release: [2u64],
+        pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+        has_dev: false, dev_n: 0u64, local: [], raw: "2.0.0"
+    })
+    let slv_base_cats: Vec<ir.core.PkgCatalog> = Vec.with_capacity(50)
+    for si in 0..50u64 {
+        slv_base_cats.push(ir.core.new_pkg_catalog("sd-${si}", [ir.core.clone_version(slv_v1), ir.core.clone_version(slv_v2)], [1u32, 2u32]))
+    }
+    let tslv0 = std.perf.now_ns()
+    i = 0u64
+    while i < slv_it {
+        let cats_run: Vec<ir.core.PkgCatalog> = Vec.with_capacity(50)
+        for c in slv_base_cats {
+            cats_run.push(c.clone())
+        }
+        let srun = ir.core.new_solver(cats_run, ir.core.marker_true(), ir.core.default_solve_options())
+        ir.core.add_root_req(mut srun, 0u32, [(1u64 << 1u64) | (1u64 << 2u64)], ir.core.marker_true(), "root")
+        for ei in 0..48u64 {
+            ir.core.add_dep_clause(mut srun, ei.to_u32(), [1u64 << 2u64], (ei + 1u64).to_u32(), [1u64 << 2u64], ir.core.marker_true(), "d-hi")
+            ir.core.add_dep_clause(mut srun, ei.to_u32(), [1u64 << 1u64], (ei + 1u64).to_u32(), [1u64 << 1u64], ir.core.marker_true(), "d-lo")
+        }
+        ir.core.add_dep_clause(mut srun, 48u32, [(1u64 << 1u64) | (1u64 << 2u64)], 49u32, [1u64 << 1u64], ir.core.marker_true(), "force-lo")
+        if ir.core.solve(mut srun, 5000u64) is .Sat(m) { sink += m.len() }
+        i += 1u64
+    }
+    let tslv1 = std.perf.now_ns()
+    let solver_ns_per_op = (tslv1 - tslv0).to_f64() / slv_it.to_f64()
+
+    // 12. IRPACK01 build + O(1) zero-alloc lookup (32 modules, 4 dists)
+    let irp_mods: Vec<ir.core.IrPackModuleInput> = Vec.with_capacity(32)
+    let irp_dists: Vec<ir.core.IrPackDistInput> = Vec.with_capacity(4)
+    for di in 0..4u64 {
+        irp_dists.push(ir.core.IrPackDistInput {
+            name: "pkg${di}"
+            version: "1.0.0"
+            metadata: "Metadata-Version: 2.1\nName: pkg${di}\nVersion: 1.0.0\n"
+            entry_points: ""
+            top_level: "pkg${di}\n"
+        })
+        for mi in 0..8u64 {
+            irp_mods.push(ir.core.IrPackModuleInput {
+                fullname: "pkg${di}.mod${mi}"
+                relpath: "pkg${di}/mod${mi}.py"
+                code_bytes: [0xe3u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x53, 0x00]
+                src_bytes: [0x78u8, 0x3d, 0x31, 0x0a]
+                is_pkg: mi == 0u64
+                has_disk_dir: false
+                dist_idx: di.to_u32()
+            })
+        }
+    }
+    let irp_build_it = if iters > 500u64 { 500u64 } else if iters == 0u64 { 1u64 } else { iters }
+    let pack_sample: Vec<u8> = (try ir.core.encode_irpack(
+        0x0DF3_0D0Au32, 12u32, ir.core.IRPACK_FLAG_ENV_MERGED, irp_mods.view_of(), irp_dists.view_of()
+    )).unwrap_or([])
+    let tirpb0 = std.perf.now_ns()
+    i = 0u64
+    while i < irp_build_it {
+        if (try ir.core.encode_irpack(0x0DF3_0D0Au32, 12u32, ir.core.IRPACK_FLAG_ENV_MERGED, irp_mods.view_of(), irp_dists.view_of())) is .Ok(pk) {
+            sink += pk.len()
+        }
+        i += 1u64
+    }
+    let tirpb1 = std.perf.now_ns()
+    let irpack_build_ns_per_op = (tirpb1 - tirpb0).to_f64() / irp_build_it.to_f64()
+
+    let pack_view = pack_sample.view_of()
+    let pack_hdr = (try ir.core.parse_irpack_header(pack_view)).unwrap_or(ir.core.IrPackHeader {
+        version: 1u32, py_magic: 0u32, page_shift: 12u32, flags: 0u32, slot_cnt: 0u32,
+        mod_cnt: 0u64, table_off: 0u64, strtab_off: 0u64, strtab_len: 0u64,
+        code_off: 0u64, src_off: 0u64, dist_off: 0u64, total_size: 0u64
+    })
+    let lkp_it = if iters == 0u64 { 1u64 } else { iters }
+    let al0 = std.perf.heap_allocs()
+    let tirpl0 = std.perf.now_ns()
+    i = 0u64
+    while i < lkp_it {
+        if ir.core.irpack_lookup(pack_view, pack_hdr, "pkg2.mod5") is .Some(hit) {
+            sink += hit.code_len
+        }
+        i += 1u64
+    }
+    let tirpl1 = std.perf.now_ns()
+    let al1 = std.perf.heap_allocs()
+    let irpack_lookup_ns_per_op = (tirpl1 - tirpl0).to_f64() / lkp_it.to_f64()
+    let irpack_lookup_allocs = al1 - al0
+
+    let pep440_ns_per_op = pep440_ns
+
+    // Identify highest-cost subsystem automatically for recursive self-profiling
+    let bottleneck = "pep440"
+    let bottleneck_ns = pep440_ns_per_op
+    if pep508_ns_per_op > bottleneck_ns { bottleneck = "pep508"; bottleneck_ns = pep508_ns_per_op }
+    if solver_ns_per_op > bottleneck_ns { bottleneck = "solver"; bottleneck_ns = solver_ns_per_op }
+    if lock_encode_ns_per_op > bottleneck_ns { bottleneck = "lock_encode"; bottleneck_ns = lock_encode_ns_per_op }
+    if lock_decode_ns_per_op > bottleneck_ns { bottleneck = "lock_decode"; bottleneck_ns = lock_decode_ns_per_op }
+    if irpack_build_ns_per_op > bottleneck_ns { bottleneck = "irpack_build"; bottleneck_ns = irpack_build_ns_per_op }
+    if irpack_lookup_ns_per_op > bottleneck_ns { bottleneck = "irpack_lookup"; bottleneck_ns = irpack_lookup_ns_per_op }
+
     if json_mode {
-        out_str("{\"iters\":${iters},\"sink\":${sink},\"pep503_ns\":${pep503_ns},\"pep503_allocs\":${pep503_allocs},\"pep440_ns\":${pep440_ns},\"pep440_allocs\":${pep440_allocs},\"marker_ns\":${marker_ns},\"marker_allocs\":${marker_allocs},\"lock_verify_100p_ns\":${lock_verify_ns},\"lock_verify_100p_allocs\":${lock_verify_allocs},\"lock_bin_bytes\":${lbin.len()},\"botocore_3000v_us\":${botocore_us},\"chain_200p_us\":${chain200_us},\"chain_500p_us\":${chain500_us},\"diamond_50p_us\":${diamond50_us}}\n")
+        out_str("{\"iters\":${iters},\"sink\":${sink},\"pep440_ns_per_op\":${pep440_ns_per_op},\"pep508_ns_per_op\":${pep508_ns_per_op},\"solver_ns_per_op\":${solver_ns_per_op},\"lock_encode_ns_per_op\":${lock_encode_ns_per_op},\"lock_decode_ns_per_op\":${lock_decode_ns_per_op},\"irpack_build_ns_per_op\":${irpack_build_ns_per_op},\"irpack_lookup_ns_per_op\":${irpack_lookup_ns_per_op},\"irpack_lookup_allocs\":${irpack_lookup_allocs},\"bottleneck\":\"${bottleneck}\",\"bottleneck_ns_per_op\":${bottleneck_ns},\"pep503_ns\":${pep503_ns},\"pep503_allocs\":${pep503_allocs},\"pep440_ns\":${pep440_ns},\"pep440_allocs\":${pep440_allocs},\"marker_ns\":${marker_ns},\"marker_allocs\":${marker_allocs},\"lock_verify_100p_ns\":${lock_verify_ns},\"lock_verify_100p_allocs\":${lock_verify_allocs},\"lock_bin_bytes\":${lbin.len()},\"botocore_3000v_us\":${botocore_us},\"chain_200p_us\":${chain200_us},\"chain_500p_us\":${chain500_us},\"diamond_50p_us\":${diamond50_us}}\n")
     } else {
+        out_str("pep440_ns_per_op:       ${pep440_ns_per_op} ns/op (allocs=${pep440_allocs})\n")
+        out_str("pep508_ns_per_op:       ${pep508_ns_per_op} ns/op (fast_match=${marker_ns} ns/op, allocs=${marker_allocs})\n")
+        out_str("solver_ns_per_op:       ${solver_ns_per_op} ns/op (diamond_50p=${diamond50_us} us, botocore_3000v=${botocore_us} us)\n")
+        out_str("lock_encode_ns_per_op:  ${lock_encode_ns_per_op} ns/op (${lbin.len()} B)\n")
+        out_str("lock_decode_ns_per_op:  ${lock_decode_ns_per_op} ns/op (fast_verify=${lock_verify_ns} ns/op, allocs=${lock_verify_allocs})\n")
+        out_str("irpack_build_ns_per_op: ${irpack_build_ns_per_op} ns/op (32 mods, ${pack_sample.len()} B)\n")
+        out_str("irpack_lookup_ns_per_op:${irpack_lookup_ns_per_op} ns/op (allocs=${irpack_lookup_allocs})\n")
         out_str("pep503 normalize_into:  ${pep503_ns} ns/op (allocs=${pep503_allocs})\n")
-        out_str("pep440 pack+cmp u64:    ${pep440_ns} ns/op (allocs=${pep440_allocs})\n")
-        out_str("marker 56B match:       ${marker_ns} ns/op (allocs=${marker_allocs})\n")
-        out_str("lock.bin O(E) 100p:     ${lock_verify_ns} ns/op (allocs=${lock_verify_allocs}, ${lbin.len()} B)\n")
-        out_str("botocore 3000v solve:   ${botocore_us} us\n")
-        out_str("diamond 50p solve:      ${diamond50_us} us\n")
-        out_str("chain 200p solve:       ${chain200_us} us\n")
-        out_str("chain 500p solve:       ${chain500_us} us\n")
+        out_str("chain 200p / 500p:      ${chain200_us} us / ${chain500_us} us\n")
+        out_str("bottleneck:             ${bottleneck} (${bottleneck_ns} ns/op)\n")
     }
     0u8
 }
@@ -405,7 +553,7 @@ priv fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys, 
     let json_mode = has_flag(args, "--json")
 
     if cmd == "--version" || cmd == "-V" {
-        out_str("ir 0.0.15 (Infrarouge — Blood 0.0.22)\n")
+        out_str("ir 0.0.16 (Infrarouge — Blood 0.0.22)\n")
         return 0u8
     }
     if cmd == "doctor" { return cmd_doctor(args) }
@@ -511,7 +659,12 @@ priv fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys, 
             }
             let w = files[best_idx]
             picked_name = w.filename.clone()
-            picked_path = fetch_wheel_verified(w.url, w.filename, w.sha256_hex, cache_dir) catch {
+            picked_path = fetch_wheel_verified(WheelVerifyRequest {
+                url: w.url.clone()
+                filename: w.filename.clone()
+                expected_sha256_hex: w.sha256_hex.clone()
+                cache_dir: cache_dir.clone()
+            }) catch {
                 e => {
                     err_str("ir fetch wheel failed: ${e}")
                     return 1u8

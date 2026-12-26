@@ -166,24 +166,41 @@ pub fn core_single_bit(plat: u64, py_minor: u64) -> [u64; 4] {
     else { [0u64, 0u64, 0u64, mask] }
 }
 
-pub fn core_mask_for_platform(plat: u64) -> [u64; 4] {
-    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let py: u64 = 0u64
-    while py < PY_MINOR_COUNT {
-        c = core_or(c, core_single_bit(plat, py))
-        py += 1u64
-    }
-    c
+/// Broadcasts any 12-bit Python-minor mask (`m12 <= 0xFFF`) across all 21 platform slots in O(1) SWAR arithmetic.
+@inline
+@overflow(wrap)
+priv fn broadcast_py_mask12(m12: u64) -> [u64; 4] {
+    let m = m12 & 0xFFFu64
+    let rep = m * 0x0001_0010_0100_1001u64
+    let w0 = rep | (m << 60u64)
+    let w1 = (m >> 4u64) | (rep << 8u64)
+    let w2 = (m >> 8u64) | (rep << 4u64)
+    let w3 = rep & CORE_W3_ALL
+    [w0, w1, w2, w3]
 }
 
-pub fn core_mask_for_py_minor(py_minor: u64) -> [u64; 4] {
-    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let p: u64 = 0u64
-    while p < PLAT_COUNT {
-        c = core_or(c, core_single_bit(p, py_minor))
-        p += 1u64
+@inline
+pub fn core_mask_for_platform(plat: u64) -> [u64; 4] {
+    if plat >= PLAT_COUNT {
+        return [0u64, 0u64, 0u64, 0u64]
     }
-    c
+    let idx = plat * 12u64
+    let w = idx >> 6u64
+    let b = idx & 63u64
+    let lo = 0xFFFu64 << b
+    let hi = if b > 52u64 { 0xFFFu64 >> (64u64 - b) } else { 0u64 }
+    if w == 0u64 { [lo, hi, 0u64, 0u64] }
+    else if w == 1u64 { [0u64, lo, hi, 0u64] }
+    else if w == 2u64 { [0u64, 0u64, lo, hi] }
+    else { [0u64, 0u64, 0u64, lo & CORE_W3_ALL] }
+}
+
+@inline
+pub fn core_mask_for_py_minor(py_minor: u64) -> [u64; 4] {
+    if py_minor >= PY_MINOR_COUNT {
+        return [0u64, 0u64, 0u64, 0u64]
+    }
+    broadcast_py_mask12(1u64 << py_minor)
 }
 
 pub fn marker_refresh_flags(move m: MarkerExpr) -> MarkerExpr {
@@ -312,18 +329,20 @@ pub struct MarkerArena {
 }
 
 pub fn new_marker_arena() -> MarkerArena {
-    // Indices 0 = BDD_FALSE, 1 = BDD_TRUE
+    // Lazy zero-allocation initialization: sentinels pushed on first `bdd_mk` / `intern_extra` call.
     MarkerArena {
-        bdd_nodes: [0u64, 0u64]
+        bdd_nodes: []
         bdd_unique: Map.new()
         ast_nodes: []
-        extra_names: [""]
-        extra_ids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x49u8, 0x52u8, 0x30u8, 0x31u8, 0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8, 0x22u8, 0xa8u8, 0xa9u8, 0x1fu8]))
+        extra_names: []
+        extra_ids: std.SecureMap.with_key_and_capacity(std.crypto.SipKey.from_bytes([0x49u8, 0x52u8, 0x30u8, 0x31u8, 0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8, 0x22u8, 0xa8u8, 0xa9u8, 0x1fu8]), 0u64)
     }
 }
 
 pub fn intern_extra(mut a: MarkerArena, name: str) -> u32 {
-    if a.extra_ids.get_cloned_str(name) is .Some(id) {
+    if a.extra_names.len() == 0u64 {
+        a.extra_names.push("")
+    } else if a.extra_ids.get_cloned_str(name) is .Some(id) {
         return id
     }
     let id = a.extra_names.len().to_u32()
@@ -338,10 +357,17 @@ pub fn bdd_mk(mut a: MarkerArena, var_id: u16, lo: u32, hi: u32) -> Option<u32> 
     if lo == hi {
         return .Some(lo)
     }
-    let packed = pack_bdd_node(var_id, lo, hi)
-    if a.bdd_unique.get_cloned(packed) is .Some(id) {
-        return .Some(id)
+    if a.bdd_nodes.len() == 0u64 {
+        // Indices 0 = BDD_FALSE, 1 = BDD_TRUE
+        a.bdd_nodes.push(0u64)
+        a.bdd_nodes.push(0u64)
+    } else {
+        let packed_chk = pack_bdd_node(var_id, lo, hi)
+        if a.bdd_unique.get_cloned(packed_chk) is .Some(id) {
+            return .Some(id)
+        }
     }
+    let packed = pack_bdd_node(var_id, lo, hi)
     if a.bdd_nodes.len() >= BDD_NODE_CAP {
         return .None
     }
@@ -476,48 +502,38 @@ pub fn marker_matches_target(m: MarkerExpr, t: MarkerTarget) -> bool {
     true
 }
 
-/// Convenience masks for common PEP 508 environment markers.
+/// Convenience O(1) precomputed / SWAR masks for common PEP 508 environment markers.
+@inline
 pub fn core_mask_linux() -> [u64; 4] {
-    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let p: u64 = 0u64
-    while p <= PLAT_LINUX_MUSL_RISCV64 {
-        c = core_or(c, core_mask_for_platform(p))
-        p += 1u64
-    }
-    c = core_or(c, core_mask_for_platform(PLAT_ANDROID_ARM64))
-    c = core_or(c, core_mask_for_platform(PLAT_ANDROID_X64))
-    c
+    [0xFFFF_FFFF_FFFF_FFFFu64, 0x00FF_FFFF_FFFF_FFFFu64, 0xFFF0_0000_0000_0000u64, 0x0000_0000_0000_0FFFu64]
 }
 
+@inline
 pub fn core_mask_windows() -> [u64; 4] {
-    core_or(
-        core_or(core_mask_for_platform(PLAT_WIN_X64), core_mask_for_platform(PLAT_WIN_ARM64)),
-        core_mask_for_platform(PLAT_WIN_X86)
-    )
+    [0u64, 0u64, 0x000F_FFFF_FFFF_0000u64, 0u64]
 }
 
+@inline
 pub fn core_mask_macos() -> [u64; 4] {
-    core_or(core_mask_for_platform(PLAT_MACOS_ARM64), core_mask_for_platform(PLAT_MACOS_X64))
+    [0u64, 0xFF00_0000_0000_0000u64, 0x0000_0000_0000_FFFFu64, 0u64]
 }
 
+@inline
 pub fn core_mask_py_ge(min_bucket: u64) -> [u64; 4] {
-    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let py = min_bucket
-    while py < PY_OTHER {
-        c = core_or(c, core_mask_for_py_minor(py))
-        py += 1u64
+    if min_bucket >= PY_OTHER {
+        return [0u64, 0u64, 0u64, 0u64]
     }
-    c
+    let m12 = 0x7FFu64 & ~((1u64 << min_bucket) - 1u64)
+    broadcast_py_mask12(m12)
 }
 
+@inline
 pub fn core_mask_py_lt(max_excl_bucket: u64) -> [u64; 4] {
-    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let py: u64 = 0u64
-    while py < max_excl_bucket && py < PY_OTHER {
-        c = core_or(c, core_mask_for_py_minor(py))
-        py += 1u64
+    let cap = if max_excl_bucket > PY_OTHER { PY_OTHER } else { max_excl_bucket }
+    if cap == 0u64 {
+        return [0u64, 0u64, 0u64, 0u64]
     }
-    c
+    broadcast_py_mask12((1u64 << cap) - 1u64)
 }
 
 pub fn py_minor_bucket(major: u64, minor: u64) -> u64 {
@@ -534,191 +550,609 @@ pub fn py_minor_bucket(major: u64, minor: u64) -> u64 {
     else { PY_GE_316 }
 }
 
-priv fn parse_py_bucket_from_str(v: str) -> Option<u64> {
-    let parts = v.split(".")
-    if parts.len() < 1 { return .None }
-    let maj_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
-    let .Some(maj) = maj_opt else { return .None }
-    let min = if parts.len() >= 2 {
-        let min_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
-        min_opt ?? 0u64
-    } else {
-        0u64
+@inline
+priv fn p508_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn p508_trim(raw: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len
+    while lo < hi && p508_is_ws(raw[lo]) { lo += 1u64 }
+    while hi > lo && p508_is_ws(raw[hi - 1u64]) { hi -= 1u64 }
+    (lo, hi)
+}
+
+@inline
+priv fn p508_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_py_bucket_bytes(raw: [u8]) -> Option<u64> {
+    let (lo, hi) = p508_trim(raw)
+    if lo >= hi { return .None }
+    let s = raw[lo..hi]
+    let i: u64 = 0u64
+    if s[0] < '0' || s[0] > '9' { return .None }
+    let maj: u64 = 0u64
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        maj = maj * 10u64 + (s[i] - '0').to_u64()
+        i += 1u64
+    }
+    let min: u64 = 0u64
+    if i < s.len && s[i] == '.' {
+        i += 1u64
+        while i < s.len && s[i] >= '0' && s[i] <= '9' {
+            min = min * 10u64 + (s[i] - '0').to_u64()
+            i += 1u64
+        }
     }
     .Some(py_minor_bucket(maj, min))
 }
 
-priv fn strip_quotes(s: str) -> str {
-    let t = s.trim()
-    let b: [u8] = t
-    if b.len >= 2 && ((b[0] == '\'' && b[b.len - 1] == '\'') || (b[0] == '"' && b[b.len - 1] == '"')) {
-        let sub: view str = t[1..(t.len() - 1)]
-        sub.to_owned()
+@inline
+priv fn strip_quotes_bytes(raw: [u8]) -> [u8] {
+    let (lo, hi) = p508_trim(raw)
+    let s = raw[lo..hi]
+    if s.len >= 2u64 && ((s[0] == '\'' && s[s.len - 1u64] == '\'') || (s[0] == '"' && s[s.len - 1u64] == '"')) {
+        s[1u64..(s.len - 1u64)]
     } else {
-        t
+        s
     }
 }
 
-priv fn eval_atom(mut arena: MarkerArena, atom: str) -> MarkerExpr {
-    let t = atom.trim()
-    if t.is_empty() { return marker_true() }
+/// Evaluates one non-`extra` marker atom on `[u8]` with zero heap allocations.
+/// Returns `.None` ONLY when `lhs == "extra"` (which requires `MarkerArena` interning).
+@overflow(wrap)
+priv fn eval_atom_bytes_no_extra(atom_raw: [u8]) -> Option<MarkerExpr> {
+    let (alo, ahi) = p508_trim(atom_raw)
+    if alo >= ahi { return .Some(marker_true()) }
+    let t = atom_raw[alo..ahi]
+    // Unwrap balanced outer parentheses `( ... )`
+    while t.len >= 2u64 && t[0] == '(' && t[t.len - 1u64] == ')' {
+        let depth: u64 = 0u64
+        let wraps_all = true
+        let k: u64 = 0u64
+        while k + 1u64 < t.len {
+            let c = t[k]
+            if c == '\'' || c == '"' {
+                let q = c
+                k += 1u64
+                while k < t.len && t[k] != q { k += 1u64 }
+            } else if c == '(' {
+                depth += 1u64
+            } else if c == ')' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    wraps_all = false
+                    break
+                }
+            }
+            k += 1u64
+        }
+        if !wraps_all { break }
+        let (ilo, ihi) = p508_trim(t[1u64..(t.len - 1u64)])
+        t = t[1u64..(t.len - 1u64)][ilo..ihi]
+    }
+    if t.len == 0u64 { return .Some(marker_true()) }
 
-    // Detect binary comparison operator
-    let op = ""
-    let lhs = ""
-    let rhs = ""
-    if (try t.find("==")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 2)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = "=="
-    } else if (try t.find("!=")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 2)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = "!="
-    } else if (try t.find(">=")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 2)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = ">="
-    } else if (try t.find("<=")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 2)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = "<="
-    } else if (try t.find(">")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 1)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = ">"
-    } else if (try t.find("<")).ok() is .Some(p) {
-        let l: view str = t[0..p]
-        let r: view str = t[(p + 1)..t.len()]
-        lhs = l.trim()
-        rhs = strip_quotes(r.to_owned())
-        op = "<"
-    } else {
-        return marker_true()
+    // Single-pass operator scan outside quotes: 1:==, 2:!=, 3:>=, 4:<=, 5:>, 6:<
+    let op_code: u8 = 0u8
+    let op_pos: u64 = 0u64
+    let op_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len {
+        let c = t[i]
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1u64
+            while i < t.len && t[i] != q { i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < t.len && c == '=' && t[i + 1u64] == '=' {
+            op_code = 1u8; op_pos = i; op_len = 2u64; break
+        }
+        if i + 1u64 < t.len && c == '!' && t[i + 1u64] == '=' {
+            op_code = 2u8; op_pos = i; op_len = 2u64; break
+        }
+        if i + 1u64 < t.len && c == '>' && t[i + 1u64] == '=' {
+            op_code = 3u8; op_pos = i; op_len = 2u64; break
+        }
+        if i + 1u64 < t.len && c == '<' && t[i + 1u64] == '=' {
+            op_code = 4u8; op_pos = i; op_len = 2u64; break
+        }
+        if c == '>' {
+            op_code = 5u8; op_pos = i; op_len = 1u64; break
+        }
+        if c == '<' {
+            op_code = 6u8; op_pos = i; op_len = 1u64; break
+        }
+        i += 1u64
+    }
+    if op_code == 0u8 {
+        return .Some(marker_true())
+    }
+
+    let (llo, lhi) = p508_trim(t[0u64..op_pos])
+    let lhs = t[0u64..op_pos][llo..lhi]
+    let rhs = strip_quotes_bytes(t[(op_pos + op_len)..t.len])
+
+    if p508_eq(lhs, "extra") {
+        return .None
     }
 
     let m = marker_true()
-    if lhs == "sys_platform" || lhs == "platform_system" || lhs == "os_name" {
-        let target_mask = if rhs == "linux" || rhs == "Linux" {
+    if p508_eq(lhs, "sys_platform") || p508_eq(lhs, "platform_system") || p508_eq(lhs, "os_name") {
+        let target_mask = if p508_eq(rhs, "linux") || p508_eq(rhs, "Linux") {
             core_mask_linux()
-        } else if rhs == "win32" || rhs == "Windows" || rhs == "nt" {
+        } else if p508_eq(rhs, "win32") || p508_eq(rhs, "Windows") || p508_eq(rhs, "nt") {
             core_mask_windows()
-        } else if rhs == "darwin" || rhs == "Darwin" {
+        } else if p508_eq(rhs, "darwin") || p508_eq(rhs, "Darwin") {
             core_mask_macos()
-        } else if rhs == "android" {
+        } else if p508_eq(rhs, "android") {
             core_or(core_mask_for_platform(PLAT_ANDROID_ARM64), core_mask_for_platform(PLAT_ANDROID_X64))
-        } else if rhs == "ios" {
+        } else if p508_eq(rhs, "ios") {
             core_mask_for_platform(PLAT_IOS_ARM64)
-        } else if rhs == "never" {
+        } else if p508_eq(rhs, "never") {
             [0u64, 0u64, 0u64, 0u64]
-        } else if rhs == "posix" {
+        } else if p508_eq(rhs, "posix") {
             core_not(core_mask_windows())
         } else {
             m.core
         }
-        if op == "==" { m.core = target_mask }
-        else if op == "!=" { m.core = core_not(target_mask) }
-    } else if lhs == "python_version" || lhs == "python_full_version" {
-        if parse_py_bucket_from_str(rhs) is .Some(bkt) {
-            let pmask = if op == "==" {
+        if op_code == 1u8 { m.core = target_mask }
+        else if op_code == 2u8 { m.core = core_not(target_mask) }
+    } else if p508_eq(lhs, "python_version") || p508_eq(lhs, "python_full_version") {
+        if parse_py_bucket_bytes(rhs) is .Some(bkt) {
+            let pmask = if op_code == 1u8 {
                 core_mask_for_py_minor(bkt)
-            } else if op == "!=" {
+            } else if op_code == 2u8 {
                 core_not(core_mask_for_py_minor(bkt))
-            } else if op == ">=" {
+            } else if op_code == 3u8 {
                 core_mask_py_ge(bkt)
-            } else if op == "<" {
+            } else if op_code == 6u8 {
                 core_mask_py_lt(bkt)
-            } else if op == ">" {
+            } else if op_code == 5u8 {
                 core_mask_py_ge(bkt + 1u64)
-            } else if op == "<=" {
+            } else if op_code == 4u8 {
                 core_mask_py_lt(bkt + 1u64)
             } else {
                 m.core
             }
             m.core = pmask
         }
-    } else if lhs == "platform_python_implementation" || lhs == "implementation_name" {
-        let ib = if rhs == "CPython" || rhs == "cpython" { IMPL_CPYTHON }
-            else if rhs == "PyPy" || rhs == "pypy" { IMPL_PYPY }
-            else if rhs == "GraalPy" || rhs == "graalpy" { IMPL_GRAALPY }
+    } else if p508_eq(lhs, "platform_python_implementation") || p508_eq(lhs, "implementation_name") {
+        let ib = if p508_eq(rhs, "CPython") || p508_eq(rhs, "cpython") { IMPL_CPYTHON }
+            else if p508_eq(rhs, "PyPy") || p508_eq(rhs, "pypy") { IMPL_PYPY }
+            else if p508_eq(rhs, "GraalPy") || p508_eq(rhs, "graalpy") { IMPL_GRAALPY }
             else { IMPL_OTHER }
-        if op == "==" { m.impl_mask = ib }
-        else if op == "!=" { m.impl_mask = IMPL_ALL & ~ib }
-    } else if lhs == "accel" {
-        let ab = if rhs == "cpu" { ACCEL_CPU }
-            else if rhs == "cu118" { ACCEL_CU118 }
-            else if rhs == "cu121" { ACCEL_CU121 }
-            else if rhs == "cu124" { ACCEL_CU124 }
-            else if rhs == "cu126" { ACCEL_CU126 }
-            else if rhs == "cu128" { ACCEL_CU128 }
-            else if rhs == "rocm60" { ACCEL_ROCM60 }
-            else if rhs == "rocm62" { ACCEL_ROCM62 }
-            else if rhs == "rocm64" { ACCEL_ROCM64 }
-            else if rhs == "mps" { ACCEL_MPS }
-            else if rhs == "xpu" { ACCEL_XPU }
+        if op_code == 1u8 { m.impl_mask = ib }
+        else if op_code == 2u8 { m.impl_mask = IMPL_ALL & ~ib }
+    } else if p508_eq(lhs, "accel") {
+        let ab = if p508_eq(rhs, "cpu") { ACCEL_CPU }
+            else if p508_eq(rhs, "cu118") { ACCEL_CU118 }
+            else if p508_eq(rhs, "cu121") { ACCEL_CU121 }
+            else if p508_eq(rhs, "cu124") { ACCEL_CU124 }
+            else if p508_eq(rhs, "cu126") { ACCEL_CU126 }
+            else if p508_eq(rhs, "cu128") { ACCEL_CU128 }
+            else if p508_eq(rhs, "rocm60") { ACCEL_ROCM60 }
+            else if p508_eq(rhs, "rocm62") { ACCEL_ROCM62 }
+            else if p508_eq(rhs, "rocm64") { ACCEL_ROCM64 }
+            else if p508_eq(rhs, "mps") { ACCEL_MPS }
+            else if p508_eq(rhs, "xpu") { ACCEL_XPU }
             else { ACCEL_ALL }
-        if op == "==" { m.accel = ab }
-        else if op == "!=" { m.accel = ACCEL_ALL & ~ab }
-    } else if lhs == "extra" {
-        let eid = intern_extra(mut arena, rhs)
-        if op == "==" { m.extra_id = eid }
+        if op_code == 1u8 { m.accel = ab }
+        else if op_code == 2u8 { m.accel = ACCEL_ALL & ~ab }
     }
-    marker_refresh_flags(m)
+    .Some(marker_refresh_flags(m))
+}
+
+priv fn eval_atom_bytes(mut arena: MarkerArena, atom_raw: [u8]) -> MarkerExpr {
+    if eval_atom_bytes_no_extra(atom_raw) is .Some(m) {
+        return m
+    }
+    let (alo, ahi) = p508_trim(atom_raw)
+    let t = atom_raw[alo..ahi]
+    while t.len >= 2u64 && t[0] == '(' && t[t.len - 1u64] == ')' {
+        let (ilo, ihi) = p508_trim(t[1u64..(t.len - 1u64)])
+        t = t[1u64..(t.len - 1u64)][ilo..ihi]
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < t.len {
+        if t[i] == '=' && t[i + 1u64] == '=' {
+            let rhs = strip_quotes_bytes(t[(i + 2u64)..t.len])
+            let r_str = (try std.text.from_utf8_slice(rhs)).unwrap_or("")
+            let eid = intern_extra(mut arena, r_str)
+            let m = marker_true()
+            m.extra_id = eid
+            return marker_refresh_flags(m)
+        }
+        i += 1u64
+    }
+    marker_true()
+}
+
+/// Finds the next `" or "` or `" and "` keyword outside quotes (matching `uv.lock` marker layout)
+/// without allocating intermediate `Vec<str>` buffers.
+@inline
+@overflow(wrap)
+priv fn find_kw_bytes(raw: [u8], from: u64, kw: [u8]) -> Option<u64> {
+    if kw.len > raw.len { return .None }
+    let limit = raw.len - kw.len
+    let i = from
+    while i <= limit {
+        let c = raw[i]
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1u64
+            while i < raw.len && raw[i] != q { i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if c == kw[0] && p508_eq(raw[i..(i + kw.len)], kw) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline
+priv fn combine_marker_or(acc: MarkerExpr, sub: MarkerExpr) -> MarkerExpr {
+    marker_refresh_flags(MarkerExpr {
+        core: core_or(acc.core, sub.core)
+        accel: acc.accel | sub.accel
+        residue: if acc.residue == BDD_FALSE { sub.residue } else if sub.residue == BDD_FALSE { acc.residue } else { BDD_TRUE }
+        extra_id: if acc.extra_id == 0u32 { sub.extra_id } else { acc.extra_id }
+        impl_mask: acc.impl_mask | sub.impl_mask
+        flags: 0u16
+        reserved: 0u32
+    })
+}
+
+priv fn parse_marker_and_fast(raw: [u8]) -> Option<MarkerExpr> {
+    let acc = marker_true()
+    let pos: u64 = 0u64
+    loop {
+        if find_kw_bytes(raw, pos, " and ") is .Some(hit) {
+            let .Some(atom) = eval_atom_bytes_no_extra(raw[pos..hit]) else { return .None }
+            acc = marker_and_fast(acc, atom)
+            pos = hit + 5u64
+        } else {
+            let .Some(atom) = eval_atom_bytes_no_extra(raw[pos..raw.len]) else { return .None }
+            acc = marker_and_fast(acc, atom)
+            break
+        }
+    }
+    .Some(acc)
+}
+
+/// Zero-allocation `[u8]` marker parser for all markers without `extra == '...'` interning.
+/// Returns `.None` ONLY when `extra == '...'` requires `MarkerArena`.
+pub fn parse_marker_fast(raw: [u8]) -> Option<MarkerExpr> {
+    let (lo, hi) = p508_trim(raw)
+    if lo >= hi {
+        return .Some(marker_true())
+    }
+    let s = raw[lo..hi]
+    if find_kw_bytes(s, 0u64, " or ") is .Some(first_or) {
+        let .Some(first_sub) = parse_marker_and_fast(s[0u64..first_or]) else { return .None }
+        let acc = combine_marker_or(marker_false(), first_sub)
+        let pos = first_or + 4u64
+        loop {
+            if find_kw_bytes(s, pos, " or ") is .Some(hit) {
+                let .Some(sub) = parse_marker_and_fast(s[pos..hit]) else { return .None }
+                acc = combine_marker_or(acc, sub)
+                pos = hit + 4u64
+            } else {
+                let .Some(sub) = parse_marker_and_fast(s[pos..s.len]) else { return .None }
+                acc = combine_marker_or(acc, sub)
+                break
+            }
+        }
+        return .Some(acc)
+    }
+    parse_marker_and_fast(s)
+}
+
+priv fn parse_marker_and_bytes(mut arena: MarkerArena, raw: [u8]) -> MarkerExpr {
+    let acc = marker_true()
+    let pos: u64 = 0u64
+    loop {
+        if find_kw_bytes(raw, pos, " and ") is .Some(hit) {
+            let atom = eval_atom_bytes(mut arena, raw[pos..hit])
+            acc = marker_and(mut arena, acc, atom)
+            pos = hit + 5u64
+        } else {
+            let atom = eval_atom_bytes(mut arena, raw[pos..raw.len])
+            acc = marker_and(mut arena, acc, atom)
+            break
+        }
+    }
+    acc
+}
+
+/// Parses a PEP 508 environment marker from `[u8]` with zero intermediate `Vec<str>` allocations.
+pub fn parse_marker_bytes(mut arena: MarkerArena, raw: [u8]) -> MarkerExpr {
+    if parse_marker_fast(raw) is .Some(fast_m) {
+        return fast_m
+    }
+    let (lo, hi) = p508_trim(raw)
+    if lo >= hi {
+        return marker_true()
+    }
+    let s = raw[lo..hi]
+    if find_kw_bytes(s, 0u64, " or ") is .Some(first_or) {
+        let acc = combine_marker_or(marker_false(), parse_marker_and_bytes(mut arena, s[0u64..first_or]))
+        let pos = first_or + 4u64
+        loop {
+            if find_kw_bytes(s, pos, " or ") is .Some(hit) {
+                let sub = parse_marker_and_bytes(mut arena, s[pos..hit])
+                acc = combine_marker_or(acc, sub)
+                pos = hit + 4u64
+            } else {
+                let sub = parse_marker_and_bytes(mut arena, s[pos..s.len])
+                acc = combine_marker_or(acc, sub)
+                break
+            }
+        }
+        return acc
+    }
+    parse_marker_and_bytes(mut arena, s)
 }
 
 /// Parses a PEP 508 environment marker string (supporting `and`, `or`, parenthesized
 /// groups, platform/Python/implementation/extra predicates, and `ir`'s `accel` axis).
 pub fn parse_marker(mut arena: MarkerArena, expr: str) -> MarkerExpr {
-    let t = expr.trim()
-    if t.is_empty() {
-        return marker_true()
-    }
-    // Split top-level `or` (lowest precedence)
-    let or_parts: Vec<str> = t.split(" or ")
-    if or_parts.len() > 1 {
-        let acc = marker_false()
-        for part in or_parts {
-            let sub = parse_marker_and(mut arena, part)
-            acc = MarkerExpr {
-                core: core_or(acc.core, sub.core)
-                accel: acc.accel | sub.accel
-                residue: if acc.residue == BDD_FALSE { sub.residue } else if sub.residue == BDD_FALSE { acc.residue } else { BDD_TRUE }
-                extra_id: if acc.extra_id == 0u32 { sub.extra_id } else { acc.extra_id }
-                impl_mask: acc.impl_mask | sub.impl_mask
-                flags: 0u16
-                reserved: 0u32
-            }
-            acc = marker_refresh_flags(acc)
-        }
-        return acc
-    }
-    parse_marker_and(mut arena, t)
+    let raw: [u8] = expr
+    parse_marker_bytes(mut arena, raw)
 }
 
-priv fn parse_marker_and(mut arena: MarkerArena, expr: str) -> MarkerExpr {
-    let and_parts: Vec<str> = expr.trim().split(" and ")
-    let acc = marker_true()
-    for part in and_parts {
-        let cleaned = part.trim()
-        let b: [u8] = cleaned
-        if b.len >= 2 && b[0] == '(' && b[b.len - 1] == ')' {
-            let inner: view str = cleaned[1..(cleaned.len() - 1)]
-            let atom = eval_atom(mut arena, inner.to_owned())
-            acc = marker_and(mut arena, acc, atom)
+// ============================================================================
+// Single-pass zero-allocation PEP 508 requirement lexer & evaluator
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Pep508Error {
+    pub offset: u64
+    pub msg: str
+}
+
+/// Compact 40-byte `Copy` byte-offset spans produced by `lex_pep508_req_fast` over `raw: [u8]`.
+@derive(Copy, Eq, Show)
+pub struct Pep508ReqSpan {
+    pub name_lo: u32
+    pub name_hi: u32
+    pub extras_lo: u32
+    pub extras_hi: u32
+    pub spec_lo: u32
+    pub spec_hi: u32
+    pub url_lo: u32
+    pub url_hi: u32
+    pub marker_lo: u32
+    pub marker_hi: u32
+}
+
+pub struct Pep508Requirement {
+    pub name: str
+    pub norm_name: str
+    pub extras: Vec<str>
+    pub specs: SpecifierSet
+    pub url: str
+    pub marker: MarkerExpr
+}
+
+@inline
+priv fn is_pep508_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn is_pep508_ident_cont(b: u8) -> bool {
+    is_pep508_ident_start(b) || b == '-' || b == '_' || b == '.'
+}
+
+/// Single-pass zero-allocation PEP 508 requirement lexer (`pkg[extra]>=1.0,<2.0; marker`
+/// or `pkg @ https://... ; marker`). Avoids all intermediate token `Vec` allocations.
+@overflow(wrap)
+pub fn lex_pep508_req_fast(raw: [u8]) -> Option<Pep508ReqSpan> {
+    let (lo, hi) = p508_trim(raw)
+    if lo >= hi { return .None }
+
+    // 1. Locate top-level ';' (outside quotes) separating requirement from environment marker
+    let semi_pos = hi
+    let marker_lo = hi
+    let marker_hi = hi
+    let k = lo
+    while k < hi {
+        let c = raw[k]
+        if c == '\'' || c == '"' {
+            let q = c
+            k += 1u64
+            while k < hi && raw[k] != q { k += 1u64 }
+            if k >= hi { return .None }
+            k += 1u64
+            continue
+        }
+        if c == ';' {
+            semi_pos = k
+            let (mlo, mhi) = p508_trim(raw[(k + 1u64)..hi])
+            marker_lo = k + 1u64 + mlo
+            marker_hi = k + 1u64 + mhi
+            break
+        }
+        k += 1u64
+    }
+
+    // 2. Scan package identifier
+    let i = lo
+    if !is_pep508_ident_start(raw[i]) { return .None }
+    let name_lo = i
+    i += 1u64
+    while i < semi_pos && is_pep508_ident_cont(raw[i]) {
+        i += 1u64
+    }
+    let name_hi = i
+    if !is_pep508_ident_start(raw[name_hi - 1u64]) { return .None }
+
+    while i < semi_pos && p508_is_ws(raw[i]) { i += 1u64 }
+
+    // 3. Optional `[extra1, extra2]`
+    let extras_lo = i
+    let extras_hi = i
+    if i < semi_pos && raw[i] == '[' {
+        i += 1u64
+        let e_start = i
+        while i < semi_pos && raw[i] != ']' {
+            let ec = raw[i]
+            if !(is_pep508_ident_cont(ec) || ec == ',' || p508_is_ws(ec)) {
+                return .None
+            }
+            i += 1u64
+        }
+        if i >= semi_pos || raw[i] != ']' { return .None }
+        let (elo, ehi) = p508_trim(raw[e_start..i])
+        extras_lo = e_start + elo
+        extras_hi = e_start + ehi
+        i += 1u64
+        while i < semi_pos && p508_is_ws(raw[i]) { i += 1u64 }
+    }
+
+    // 4. Optional `@ <url>` OR version specifier `>=1.0,<2.0` / `(>=1.0,<2.0)`
+    let spec_lo = i
+    let spec_hi = i
+    let url_lo = i
+    let url_hi = i
+    if i < semi_pos {
+        if raw[i] == '@' {
+            i += 1u64
+            let (ulo, uhi) = p508_trim(raw[i..semi_pos])
+            if ulo >= uhi { return .None }
+            url_lo = i + ulo
+            url_hi = i + uhi
+            spec_lo = url_lo
+            spec_hi = url_lo
         } else {
-            let atom = eval_atom(mut arena, cleaned)
-            acc = marker_and(mut arena, acc, atom)
+            let (slo, shi) = p508_trim(raw[i..semi_pos])
+            let s0 = i + slo
+            let s1 = i + shi
+            if s1 >= s0 + 2u64 && raw[s0] == '(' {
+                if raw[s1 - 1u64] != ')' { return .None }
+                let (ilo, ihi) = p508_trim(raw[(s0 + 1u64)..(s1 - 1u64)])
+                spec_lo = s0 + 1u64 + ilo
+                spec_hi = s0 + 1u64 + ihi
+            } else {
+                if raw[s0] == '(' || raw[s1 - 1u64] == ')' { return .None }
+                spec_lo = s0
+                spec_hi = s1
+            }
         }
     }
-    acc
+
+    if hi > 0xFFFF_FFFFu64 { return .None }
+    .Some(Pep508ReqSpan {
+        name_lo: name_lo.to_u32()
+        name_hi: name_hi.to_u32()
+        extras_lo: extras_lo.to_u32()
+        extras_hi: extras_hi.to_u32()
+        spec_lo: spec_lo.to_u32()
+        spec_hi: spec_hi.to_u32()
+        url_lo: url_lo.to_u32()
+        url_hi: url_hi.to_u32()
+        marker_lo: marker_lo.to_u32()
+        marker_hi: marker_hi.to_u32()
+    })
+}
+
+/// Zero-allocation end-to-end PEP 508 requirement evaluator (`pkg>=1.0,<2.0; marker`)
+/// against a candidate version `[u8]` and concrete `MarkerTarget`.
+/// Returns `.Some(true)` if marker applies AND candidate version satisfies the specifier,
+/// `.Some(false)` if marker does not apply OR candidate version fails the specifier,
+/// and `.None` only when `+local` / `extra == '...'` / URL fallback is required.
+pub fn eval_pep508_req_fast(
+    req_raw: [u8],
+    cand_ver_raw: [u8],
+    target: MarkerTarget,
+    include_pre: bool
+) -> Option<bool> {
+    let .Some(sp) = lex_pep508_req_fast(req_raw) else { return .None }
+    if sp.url_hi > sp.url_lo { return .None }
+    if sp.marker_hi > sp.marker_lo {
+        let .Some(mk) = parse_marker_fast(req_raw[sp.marker_lo.to_u64()..sp.marker_hi.to_u64()]) else { return .None }
+        if !marker_matches_target(mk, target) {
+            return .Some(false)
+        }
+    }
+    spec_str_matches_fast(req_raw[sp.spec_lo.to_u64()..sp.spec_hi.to_u64()], cand_ver_raw, include_pre)
+}
+
+/// Parses a full PEP 508 requirement string into a typed `Pep508Requirement` using the
+/// single-pass `[u8]` span lexer without intermediate token `Vec` allocations.
+pub fn parse_pep508_requirement(mut arena: MarkerArena, text: str) -> Pep508Requirement fails { Pep508Error } {
+    let raw: [u8] = text
+    let .Some(sp) = lex_pep508_req_fast(raw) else {
+        fail Pep508Error { offset: 0u64, msg: "invalid PEP 508 requirement syntax" }
+    }
+    let name = (try std.text.from_utf8_slice(raw[sp.name_lo.to_u64()..sp.name_hi.to_u64()])).unwrap_or("")
+    let norm = (try normalize_name(name)).unwrap_or(name.clone())
+
+    let extras: Vec<str> = []
+    if sp.extras_hi > sp.extras_lo {
+        let e_lo = sp.extras_lo.to_u64()
+        let e_hi = sp.extras_hi.to_u64()
+        let estart = e_lo
+        let ei = e_lo
+        while ei <= e_hi {
+            if ei == e_hi || raw[ei] == ',' {
+                let (xlo, xhi) = p508_trim(raw[estart..ei])
+                if xlo < xhi {
+                    let ex = (try std.text.from_utf8_slice(raw[(estart + xlo)..(estart + xhi)])).unwrap_or("")
+                    let ex_norm = (try normalize_name(ex)).unwrap_or(ex)
+                    extras.push(ex_norm)
+                }
+                estart = ei + 1u64
+            }
+            ei += 1u64
+        }
+    }
+
+    let specs = if sp.spec_hi > sp.spec_lo {
+        let s_lo = sp.spec_lo.to_u64()
+        let s_hi = sp.spec_hi.to_u64()
+        let spec_s = (try std.text.from_utf8_slice(raw[s_lo..s_hi])).unwrap_or("")
+        parse_specifiers(spec_s) catch {
+            Pep440Error { offset, msg } => { fail Pep508Error { offset: s_lo + offset, msg } }
+        }
+    } else {
+        empty_spec_set()
+    }
+
+    let url = if sp.url_hi > sp.url_lo {
+        (try std.text.from_utf8_slice(raw[sp.url_lo.to_u64()..sp.url_hi.to_u64()])).unwrap_or("")
+    } else {
+        ""
+    }
+
+    let marker = if sp.marker_hi > sp.marker_lo {
+        parse_marker_bytes(mut arena, raw[sp.marker_lo.to_u64()..sp.marker_hi.to_u64()])
+    } else {
+        marker_true()
+    }
+
+    Pep508Requirement {
+        name
+        norm_name: norm
+        extras
+        specs
+        url
+        marker
+    }
 }

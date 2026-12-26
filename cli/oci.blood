@@ -3,25 +3,51 @@
 /// compression (fallback pure-Blood `std.compress.zstd`) + audited OS SHA-256 digests.
 namespace ir
 
-priv fn collect_oci_files(root: str, cur: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+priv fn find_oci_site_packages(venv_dir: str, cache_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CasError } {
+    let lib_dir = std.path.join(venv_dir, "lib")
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(lib_dir)
+    if entries_o is .Some(entries) {
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir && e.name.starts_with("python") {
+                let cand = std.path.join(std.path.join(lib_dir, e.name), "site-packages")
+                if (try std.sys.Fs.exists(cand)).unwrap_or(false) {
+                    return cand
+                }
+            }
+        }
+    }
+    let info = probe_python_cached(.None, cache_dir)?
+    venv_site_packages(venv_dir, info)
+}
+
+priv fn collect_oci_files(cur: str, rel_prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
     let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cur)
     let .Some(entries) = entries_o else { return }
     for e in entries {
         if e.name == ".ir-trash" || e.name == "__pycache__" { continue }
         let full = std.path.join(cur, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
         match e.kind {
-            std.sys.FileKind.Dir => collect_oci_files(root, full, mut out)
-            std.sys.FileKind.File => {
-                let rel = std.path.relative(root, full)
-                out.push((rel, full))
-            }
+            std.sys.FileKind.Dir => collect_oci_files(full, rel, mut out)
+            std.sys.FileKind.File => out.push((rel, full))
             _ => ()
         }
     }
 }
 
+priv fn estimate_tar_capacity(entries: [(str, Vec<u8>)]) -> u64 {
+    let cap: u64 = 1024u64
+    for (path, data) in entries {
+        let padded = (data.len() + 511u64) & ~511u64
+        let hdr_est: u64 = if path.len() > 80u64 { 1536u64 } else { 512u64 }
+        cap += hdr_est + padded
+    }
+    cap
+}
+
 priv fn build_deterministic_tar(entries: [(str, Vec<u8>)]) -> Vec<u8> fails { CasError } {
-    let out: Vec<u8> = []
+    let pre = std.bytes.Bytes.with_capacity(estimate_tar_capacity(entries))
+    let out = std.bytes.Bytes.into_vec(move pre)
     let w = tar.Writer.new()
     for (path, data) in entries {
         let h = tar.Header.file("app/site-packages/${path}", data.len())
@@ -63,12 +89,11 @@ priv fn cmd_oci_build(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
     let entrypoint = flag_val(args, "--entrypoint") ?? "python3"
     let json_mode = has_flag(args, "--json")
 
-    let info = probe_python_cached(.None, cache_dir) catch {
+    let sp_dir = find_oci_site_packages(venv_dir, cache_dir) catch {
         e => { err_str("ir oci build: ${e}"); return 1u8 }
     }
-    let sp_dir = venv_site_packages(venv_dir, info)
-    let all_files: Vec<(str, str)> = []
-    collect_oci_files(sp_dir, sp_dir, mut all_files)
+    let all_files: Vec<(str, str)> = Vec.with_capacity(512)
+    collect_oci_files(sp_dir, "", mut all_files)
     all_files.sort_by { a, b =>
         if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
     }
@@ -78,16 +103,17 @@ priv fn cmd_oci_build(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
     //   1: native binaries (.so / .pyd / .dylib / .dll)
     //   2: pure-Python modules & IRPACK01 archives (.py / .pyc / .irpack)
     //   3: resources / data / user assets
-    let l0: Vec<(str, Vec<u8>)> = []
-    let l1: Vec<(str, Vec<u8>)> = []
-    let l2: Vec<(str, Vec<u8>)> = []
-    let l3: Vec<(str, Vec<u8>)> = []
+    let n_files = all_files.len()
+    let l0: Vec<(str, Vec<u8>)> = Vec.with_capacity(64)
+    let l1: Vec<(str, Vec<u8>)> = Vec.with_capacity(32)
+    let l2: Vec<(str, Vec<u8>)> = Vec.with_capacity(n_files)
+    let l3: Vec<(str, Vec<u8>)> = Vec.with_capacity(64)
     for (rel, full) in all_files {
         let data_o: Option<Vec<u8>> = try std.sys.Fs.read(full)
         let .Some(data) = data_o else { continue }
         if rel.contains(".dist-info/") || rel.ends_with(".pth") || rel.ends_with("manifest.txt") {
             l0.push((rel.clone(), data))
-        } else if rel.ends_with(".so") || rel.contains(".so.") || rel.ends_with(".pyd") || rel.ends_with(".dylib") || rel.ends_with(".dll") {
+        } else if ir.core.is_native_binary_filename(rel) {
             l1.push((rel.clone(), data))
         } else if rel.ends_with(".py") || rel.ends_with(".pyc") || rel.ends_with(".irpack") {
             l2.push((rel.clone(), data))
@@ -102,8 +128,8 @@ priv fn cmd_oci_build(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
     }
 
     let layers: Vec<Vec<(str, Vec<u8>)>> = [l0, l1, l2, l3]
-    let diff_ids: Vec<str> = []
-    let desc_buf = std.bytes.Bytes.new()
+    let diff_ids: Vec<str> = Vec.with_capacity(4)
+    let desc_buf = std.bytes.Bytes.with_capacity(768u64)
     let total_blob_bytes: u64 = 0u64
     let li: u64 = 0u64
     while li < layers.len() {
@@ -125,35 +151,42 @@ priv fn cmd_oci_build(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
         li += 1u64
     }
 
-    let diff_json = "\"sha256:"
-    let d_buf = std.bytes.Bytes.new()
+    let d_buf = std.bytes.Bytes.with_capacity(320u64)
     let di: u64 = 0u64
     while di < diff_ids.len() {
         if di > 0u64 { d_buf.push_str(",") }
         d_buf.push_str("\"${diff_ids[di]}\"")
         di += 1u64
     }
-    let _ = diff_json
     let d_s = d_buf.to_str() ?? ""
     let desc_s = desc_buf.to_str() ?? ""
-    let cfg_json = "{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{\"Entrypoint\":[\"${entrypoint}\"],\"Env\":[\"PYTHONPATH=/app/site-packages\"]},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[${d_s}]}}\n"
-    let (cfg_hex, cfg_sz) = write_oci_blob(blobs_dir, std.bytes.of_str(cfg_json).view_of()) catch {
+    let cfg_buf = std.bytes.Bytes.with_capacity(512u64)
+    cfg_buf.push_str("{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{\"Entrypoint\":[\"${entrypoint}\"],\"Env\":[\"PYTHONPATH=/app/site-packages\"]},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[${d_s}]}}\n")
+    let (cfg_hex, cfg_sz) = write_oci_blob(blobs_dir, cfg_buf.view_of()) catch {
         e => { err_str("ir oci write config: ${e}"); return 1u8 }
     }
 
-    let manifest_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:${cfg_hex}\",\"size\":${cfg_sz}},\"layers\":[${desc_s}]}\n"
-    let (man_hex, man_sz) = write_oci_blob(blobs_dir, std.bytes.of_str(manifest_json).view_of()) catch {
+    let man_buf = std.bytes.Bytes.with_capacity(1024u64)
+    man_buf.push_str("{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:${cfg_hex}\",\"size\":${cfg_sz}},\"layers\":[${desc_s}]}\n")
+    let (man_hex, man_sz) = write_oci_blob(blobs_dir, man_buf.view_of()) catch {
         e => { err_str("ir oci write manifest: ${e}"); return 1u8 }
     }
 
     let layout_json = "{\"imageLayoutVersion\":\"1.0.0\"}\n"
-    let index_json = "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:${man_hex}\",\"size\":${man_sz},\"annotations\":{\"org.opencontainers.image.ref.name\":\"${tag}\"}}]}\n"
-    let _ = try std.sys.Fs.write_atomic(std.path.join(out_dir, "oci-layout"), std.bytes.of_str(layout_json).view_of())
-    let _ = try std.sys.Fs.write_atomic(std.path.join(out_dir, "index.json"), std.bytes.of_str(index_json).view_of())
+    let idx_buf = std.bytes.Bytes.with_capacity(384u64)
+    idx_buf.push_str("{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:${man_hex}\",\"size\":${man_sz},\"annotations\":{\"org.opencontainers.image.ref.name\":\"${tag}\"}}]}\n")
+    std.sys.Fs.write_atomic(std.path.join(out_dir, "oci-layout"), layout_json) catch {
+        std.sys.IoError { kind, .. } => { err_str("ir oci write oci-layout failed: ${kind}"); return 1u8 }
+    }
+    std.sys.Fs.write_atomic(std.path.join(out_dir, "index.json"), idx_buf.view_of()) catch {
+        std.sys.IoError { kind, .. } => { err_str("ir oci write index.json failed: ${kind}"); return 1u8 }
+    }
 
     let us = (std.perf.now_ns() - t0) / 1000u64
     if json_mode {
-        out_str("{\"ok\":true,\"tag\":\"${tag}\",\"output\":\"${out_dir}\",\"manifest_digest\":\"sha256:${man_hex}\",\"layers\":4,\"layer_bytes\":${total_blob_bytes},\"elapsed_us\":${us}}\n")
+        let jbuf = std.bytes.Bytes.with_capacity(256u64)
+        jbuf.push_str("{\"ok\":true,\"tag\":\"${tag}\",\"output\":\"${out_dir}\",\"manifest_digest\":\"sha256:${man_hex}\",\"layers\":4,\"layer_bytes\":${total_blob_bytes},\"elapsed_us\":${us}}\n")
+        out_str(jbuf.to_str() ?? "")
     } else {
         out_str("Built OCI image '${tag}' (4 layers, ${total_blob_bytes} B zstd, digest sha256:${man_hex}) in ${us} us\n")
     }

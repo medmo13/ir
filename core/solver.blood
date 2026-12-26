@@ -64,10 +64,23 @@ pub struct DomLit {
     pub t3_idx: u32     // index into `Solver.t3_masks` when pkg is T3, else UNDO_EMPTY_T3
 }
 
+@inline
+priv fn empty_dom_lit() -> DomLit {
+    DomLit {
+        pkg_id: 0u32
+        word_off: 0u64
+        word_len: 0u64
+        t3_idx: UNDO_EMPTY_T3
+    }
+}
+
 /// Positive-CNF clause scoped to `ctx: MarkerExpr`.
-/// Binary dependency clauses have the exact form:
-///   `(src in (~trigger_mask | {0})) OR (dst in req_mask)`
+/// Unary and binary clauses store `lit0` / `lit1` inline (`lits` remains empty `[]` -> zero heap allocs).
+/// Clauses with `> 2` literals store literals `2..n_lits` in `lits`.
 pub struct Clause {
+    pub lit0: DomLit
+    pub lit1: DomLit
+    pub n_lits: u32
     pub lits: Vec<DomLit>
     pub ctx: MarkerExpr
     pub w0: u32
@@ -75,6 +88,17 @@ pub struct Clause {
     pub origin_kind: u8
     pub origin_label: str
     pub active: bool
+}
+
+@inline
+pub fn clause_lit(c: Clause, idx: u64) -> DomLit {
+    if idx == 0u64 {
+        c.lit0
+    } else if idx == 1u64 {
+        c.lit1
+    } else {
+        c.lits[idx - 2u64]
+    }
 }
 
 /// Per-`(pkg_id, word_idx, level)` deduplicated undo record (16 bytes).
@@ -161,14 +185,18 @@ pub struct BitsetSolver {
     pub clauses: Vec<Clause>
     pub derivations: Vec<Derivation>
     pub watches: Vec<Vec<u32>>
+    pub watch_head: Vec<u32>
+    pub watch_entries: Vec<u64>
     pub undo_words: Vec<UndoWord>
     pub undo_t3: Vec<UndoT3>
     pub trail_pkgs: Vec<u32>
+    pub trail_lim: Vec<u64>
     pub reason_clause: Vec<u32>
     pub pkg_level: Vec<u16>
     pub activity: Vec<u64>
     pub decisions: Vec<DecisionFrame>
     pub prop_queue: Vec<u32>
+    pub in_queue: Vec<u8>
     pub prop_head: u64
     pub cur_level: u16
     pub conflicts: u64
@@ -186,14 +214,16 @@ priv fn top_word_mask(total_bits: u64, w_idx: u64) -> u64 {
 
 pub fn new_solver(move pkgs_in: Vec<PkgCatalog>, ctx: MarkerExpr, opts: SolveOptions) -> BitsetSolver {
     let p_count = pkgs_in.len()
+    let total_dom_words: u64 = 0u64
+    let has_t3 = false
+    for i in 0..p_count {
+        total_dom_words += pkgs_in[i].word_len
+        if pkgs_in[i].tier == TIER_3 { has_t3 = true }
+    }
     let pkg_dom_off: Vec<u64> = Vec.with_capacity(p_count)
-    let dom_words: Vec<u64> = []
+    let dom_words: Vec<u64> = Vec.with_capacity(total_dom_words)
     let t3_doms: Vec<bitmap.Roaring> = []
-    let t3_pkg_slot: Vec<u32> = Vec.with_capacity(p_count)
-    let watches: Vec<Vec<u32>> = Vec.with_capacity(p_count)
-    let reason_clause: Vec<u32> = Vec.with_capacity(p_count)
-    let pkg_level: Vec<u16> = Vec.with_capacity(p_count)
-    let activity: Vec<u64> = Vec.with_capacity(p_count)
+    let t3_pkg_slot: Vec<u32> = if has_t3 { Vec.with_capacity(p_count) } else { [] }
 
     for i in 0..p_count {
         let total_bits = pkgs_in[i].versions.len() + 1u64
@@ -206,17 +236,18 @@ pub fn new_solver(move pkgs_in: Vec<PkgCatalog>, ctx: MarkerExpr, opts: SolveOpt
             t3_doms.push(rb)
             for _ in 0..wlen { dom_words.push(0u64) }
         } else {
-            t3_pkg_slot.push(UNDO_EMPTY_T3)
+            if has_t3 { t3_pkg_slot.push(UNDO_EMPTY_T3) }
             for w in 0..wlen {
                 dom_words.push(top_word_mask(total_bits, w))
             }
         }
-        watches.push([])
-        reason_clause.push(UNDO_EMPTY_T3)
-        pkg_level.push(0u16)
-        activity.push(0u64)
     }
     let last_saved: Vec<u16> = Vec.filled(dom_words.len(), 0xFFFFu16)
+    let est_clauses = p_count * 2u64 + 4u64
+    let est_watches = p_count * 3u64 + 8u64
+    let est_cwords = total_dom_words * 2u64 + p_count + 8u64
+    let est_undo = p_count + 16u64
+
     BitsetSolver {
         pkgs: pkgs_in
         pkg_dom_off
@@ -225,24 +256,45 @@ pub fn new_solver(move pkgs_in: Vec<PkgCatalog>, ctx: MarkerExpr, opts: SolveOpt
         t3_doms
         t3_pkg_slot
         t3_masks: []
-        clause_words: []
-        clauses: []
+        clause_words: Vec.with_capacity(est_cwords)
+        clauses: Vec.with_capacity(est_clauses)
         derivations: []
-        watches
-        undo_words: Vec.with_capacity(1024)
+        watches: []
+        watch_head: Vec.filled(p_count, UNDO_EMPTY_T3)
+        watch_entries: Vec.with_capacity(est_watches)
+        undo_words: Vec.with_capacity(est_undo)
         undo_t3: []
         trail_pkgs: Vec.with_capacity(p_count)
-        reason_clause
-        pkg_level
-        activity
-        decisions: Vec.with_capacity(p_count)
-        prop_queue: Vec.with_capacity(p_count * 4)
+        trail_lim: Vec.with_capacity(32u64)
+        reason_clause: Vec.filled(p_count, UNDO_EMPTY_T3)
+        pkg_level: Vec.filled(p_count, 0u16)
+        activity: Vec.filled(p_count, 0u64)
+        decisions: Vec.with_capacity(32u64)
+        prop_queue: Vec.with_capacity(p_count + 4u64)
+        in_queue: Vec.filled(p_count, 0u8)
         prop_head: 0u64
         cur_level: 0u16
         conflicts: 0u64
         propagations: 0u64
         ctx_active: ctx
         minimal_churn: opts.minimal_churn
+    }
+}
+
+@inline
+priv fn add_watch(mut s: BitsetSolver, pid: u64, cid: u32) {
+    let idx = s.watch_entries.len().to_u32()
+    let packed = (s.watch_head[pid].to_u64() << 32u64) | cid.to_u64()
+    s.watch_entries.push(packed)
+    s.watch_head[pid] = idx
+}
+
+@inline
+priv fn enqueue_pkg(mut s: BitsetSolver, pkg_id: u32) {
+    let pid = pkg_id.to_u64()
+    if s.in_queue[pid] == 0u8 {
+        s.in_queue[pid] = 1u8
+        s.prop_queue.push(pkg_id)
     }
 }
 
@@ -254,7 +306,7 @@ priv fn push_clause_words(mut s: BitsetSolver, src: [u64]) -> (u64, u64) {
 
 /// Adds a root requirement: `pkg_id` MUST be in `allowed` (bit 0 = ABSENT is cleared!).
 pub fn add_root_req(mut s: BitsetSolver, pkg_id: u32, allowed: [u64], ctx: MarkerExpr, label: str) {
-    if !marker_is_subset_fast(s.ctx_active, ctx) {
+    if (ctx.flags & FLAG_ALWAYS_TRUE) == 0u16 && !marker_is_subset_fast(s.ctx_active, ctx) {
         return
     }
     let pid = pkg_id.to_u64()
@@ -262,7 +314,10 @@ pub fn add_root_req(mut s: BitsetSolver, pkg_id: u32, allowed: [u64], ctx: Marke
     let lit = DomLit { pkg_id, word_off: off, word_len: wlen, t3_idx: UNDO_EMPTY_T3 }
     let cid = s.clauses.len().to_u32()
     s.clauses.push(Clause {
-        lits: [lit]
+        lit0: lit
+        lit1: empty_dom_lit()
+        n_lits: 1u32
+        lits: []
         ctx
         w0: 0u32
         w1: 0u32
@@ -270,15 +325,8 @@ pub fn add_root_req(mut s: BitsetSolver, pkg_id: u32, allowed: [u64], ctx: Marke
         origin_label: label.clone()
         active: true
     })
-    s.derivations.push(Derivation {
-        parent_a: UNDO_EMPTY_T3
-        parent_b: UNDO_EMPTY_T3
-        pivot_pkg: pkg_id
-        origin_kind: ORIGIN_ROOT
-    })
-    s.watches[pid].push(cid)
+    add_watch(mut s, pid, cid)
     s.activity[pid] = s.activity[pid] + 16u64
-    s.prop_queue.push(pkg_id)
 }
 
 /// Adds a trigger-compressed dependency clause:
@@ -295,26 +343,28 @@ pub fn add_dep_clause(
     ctx: MarkerExpr,
     label: str
 ) {
-    if !marker_is_subset_fast(s.ctx_active, ctx) {
+    if (ctx.flags & FLAG_ALWAYS_TRUE) == 0u16 && !marker_is_subset_fast(s.ctx_active, ctx) {
         return
     }
-    let src_wlen = s.pkgs[src_pkg.to_u64()].word_len
-    let not_trig: Vec<u64> = Vec.with_capacity(src_wlen)
-    let src_total = s.pkgs[src_pkg.to_u64()].versions.len() + 1u64
-    for w in 0..src_wlen {
+    let src_pid = src_pkg.to_u64()
+    let src_wlen = s.pkgs[src_pid].word_len
+    let src_total = s.pkgs[src_pid].versions.len() + 1u64
+    let soff = s.clause_words.len()
+    let w: u64 = 0u64
+    while w < src_wlen {
         let t = if w < trigger_mask.len { trigger_mask[w] } else { 0u64 }
         let inv = (~t) & top_word_mask(src_total, w)
         let keep_abs = if w == 0u64 { inv | 1u64 } else { inv }
-        not_trig.push(keep_abs)
+        s.clause_words.push(keep_abs)
+        w += 1u64
     }
-    let (soff, swlen) = push_clause_words(mut s, not_trig.view_of())
     let (doff, dwlen) = push_clause_words(mut s, dst_allowed)
     let cid = s.clauses.len().to_u32()
     s.clauses.push(Clause {
-        lits: [
-            DomLit { pkg_id: src_pkg, word_off: soff, word_len: swlen, t3_idx: UNDO_EMPTY_T3 }
-            DomLit { pkg_id: dst_pkg, word_off: doff, word_len: dwlen, t3_idx: UNDO_EMPTY_T3 }
-        ]
+        lit0: DomLit { pkg_id: src_pkg, word_off: soff, word_len: src_wlen, t3_idx: UNDO_EMPTY_T3 }
+        lit1: DomLit { pkg_id: dst_pkg, word_off: doff, word_len: dwlen, t3_idx: UNDO_EMPTY_T3 }
+        n_lits: 2u32
+        lits: []
         ctx
         w0: 0u32
         w1: 1u32
@@ -322,23 +372,26 @@ pub fn add_dep_clause(
         origin_label: label.clone()
         active: true
     })
-    s.derivations.push(Derivation {
-        parent_a: UNDO_EMPTY_T3
-        parent_b: UNDO_EMPTY_T3
-        pivot_pkg: dst_pkg
-        origin_kind: ORIGIN_DEP
-    })
-    s.watches[src_pkg.to_u64()].push(cid)
-    s.watches[dst_pkg.to_u64()].push(cid)
+    add_watch(mut s, src_pid, cid)
+    add_watch(mut s, dst_pkg.to_u64(), cid)
 }
 
 /// Evaluates whether literal `lit` is SATISFIED (domain subset of lit mask),
 /// FALSIFIED (domain disjoint from lit mask), or UNASSIGNED.
 /// Returns: 0 = FALSE, 1 = TRUE, 2 = UNASSIGNED.
 /// Zero heap allocations for T0/T1/T2.
+@inline
 priv fn eval_lit_status(s: BitsetSolver, lit: DomLit) -> u8 {
     let pid = lit.pkg_id.to_u64()
-    if s.pkgs[pid].tier == TIER_3 && lit.t3_idx != UNDO_EMPTY_T3 {
+    let tier = s.pkgs[pid].tier
+    if tier == TIER_0 {
+        let d = s.dom_words[s.pkg_dom_off[pid]]
+        let m = if lit.word_len > 0u64 { s.clause_words[lit.word_off] } else { 0u64 }
+        if (d & m) == 0u64 { return 0u8 }
+        if (d & ~m) == 0u64 { return 1u8 }
+        return 2u8
+    }
+    if tier == TIER_3 && lit.t3_idx != UNDO_EMPTY_T3 {
         let dom = s.t3_doms[s.t3_pkg_slot[pid].to_u64()]
         let mask = s.t3_masks[lit.t3_idx.to_u64()]
         if dom.is_disjoint(mask) { return 0u8 }
@@ -364,6 +417,7 @@ priv fn eval_lit_status(s: BitsetSolver, lit: DomLit) -> u8 {
 }
 
 /// Saves a word to the undo trail at most once per `(pkg_id, word_idx, cur_level)`.
+@inline
 priv fn save_word_once(mut s: BitsetSolver, pkg_id: u32, w_idx: u64, abs_idx: u64) {
     if s.last_saved_level[abs_idx] == s.cur_level {
         return
@@ -379,9 +433,26 @@ priv fn save_word_once(mut s: BitsetSolver, pkg_id: u32, w_idx: u64, abs_idx: u6
 
 /// Intersects `D[lit.pkg_id]` with `lit`'s allowed mask.
 /// Returns `(changed, became_empty)`. Zero heap allocations for T0/T1/T2.
+@inline
 priv fn narrow_domain_to_lit(mut s: BitsetSolver, lit: DomLit, cid: u32) -> (bool, bool) {
     let pid = lit.pkg_id.to_u64()
-    if s.pkgs[pid].tier == TIER_3 && lit.t3_idx != UNDO_EMPTY_T3 {
+    let tier = s.pkgs[pid].tier
+    if tier == TIER_0 {
+        let abs_idx = s.pkg_dom_off[pid]
+        let d = s.dom_words[abs_idx]
+        let m = if lit.word_len > 0u64 { s.clause_words[lit.word_off] } else { 0u64 }
+        let nd = d & m
+        if nd == d {
+            return (false, nd == 0u64)
+        }
+        save_word_once(mut s, lit.pkg_id, 0u64, abs_idx)
+        s.dom_words[abs_idx] = nd
+        s.reason_clause[pid] = cid
+        s.pkg_level[pid] = s.cur_level
+        s.trail_pkgs.push(lit.pkg_id)
+        return (true, nd == 0u64)
+    }
+    if tier == TIER_3 && lit.t3_idx != UNDO_EMPTY_T3 {
         let slot = s.t3_pkg_slot[pid].to_u64()
         let mask = s.t3_masks[lit.t3_idx.to_u64()]
         if s.t3_doms[slot].is_subset(mask) {
@@ -437,107 +508,127 @@ pub fn propagate_one_clause(mut s: BitsetSolver, cid: u32) -> Option<u32> {
     if !s.clauses[ci].active {
         return .None
     }
-    // Universal marker eligibility invariant: skip clauses not valid across `ctx_active`
-    if !marker_is_subset_fast(s.ctx_active, s.clauses[ci].ctx) {
+    if (s.clauses[ci].ctx.flags & FLAG_ALWAYS_TRUE) == 0u16 {
+        if !marker_is_subset_fast(s.ctx_active, s.clauses[ci].ctx) {
+            return .None
+        }
+    }
+    let n_lits = s.clauses[ci].n_lits.to_u64()
+    if n_lits == 2u64 {
+        let lit0 = s.clauses[ci].lit0
+        let st0 = eval_lit_status(s, lit0)
+        if st0 == 1u8 { return .None }
+        let lit1 = s.clauses[ci].lit1
+        let st1 = eval_lit_status(s, lit1)
+        if st1 == 1u8 { return .None }
+        if st0 == 2u8 && st1 == 2u8 { return .None }
+        if st0 == 0u8 && st1 == 0u8 { return .Some(cid) }
+        let unit = if st0 == 0u8 { lit1 } else { lit0 }
+        let (changed, empty) = narrow_domain_to_lit(mut s, unit, cid)
+        if empty { return .Some(cid) }
+        if changed {
+            s.propagations += 1u64
+            enqueue_pkg(mut s, unit.pkg_id)
+        }
         return .None
     }
-    let n_lits = s.clauses[ci].lits.len()
-    if n_lits == 0 {
-        return .Some(cid)
-    }
-    if n_lits == 1 {
-        let lit = s.clauses[ci].lits[0]
+    if n_lits == 1u64 {
+        let lit = s.clauses[ci].lit0
         let (changed, empty) = narrow_domain_to_lit(mut s, lit, cid)
         if empty { return .Some(cid) }
         if changed {
             s.propagations += 1u64
-            s.prop_queue.push(lit.pkg_id)
+            enqueue_pkg(mut s, lit.pkg_id)
         }
         return .None
+    }
+    if n_lits == 0u64 {
+        return .Some(cid)
     }
 
     let w0 = s.clauses[ci].w0.to_u64()
     let w1 = s.clauses[ci].w1.to_u64()
-    let st0 = eval_lit_status(s, s.clauses[ci].lits[w0])
+    let st0 = eval_lit_status(s, clause_lit(s.clauses[ci], w0))
     if st0 == 1u8 { return .None }
-    let st1 = eval_lit_status(s, s.clauses[ci].lits[w1])
+    let st1 = eval_lit_status(s, clause_lit(s.clauses[ci], w1))
     if st1 == 1u8 { return .None }
     if st0 == 2u8 && st1 == 2u8 { return .None }
-
     if st0 == 0u8 && st1 == 0u8 {
         return .Some(cid)
     }
 
-    // One watch is FALSE; try to find a replacement non-FALSE literal
     if st0 == 0u8 {
         let k: u64 = 0u64
         while k < n_lits {
             if k != w0 && k != w1 {
-                let stk = eval_lit_status(s, s.clauses[ci].lits[k])
-                if stk != 0u8 {
+                let lk = clause_lit(s.clauses[ci], k)
+                if eval_lit_status(s, lk) != 0u8 {
                     s.clauses[ci].w0 = k.to_u32()
-                    let new_pkg = s.clauses[ci].lits[k].pkg_id.to_u64()
-                    s.watches[new_pkg].push(cid)
+                    add_watch(mut s, lk.pkg_id.to_u64(), cid)
                     return .None
                 }
             }
             k += 1u64
         }
-        // No replacement -> w1 is UNIT!
-        let unit = s.clauses[ci].lits[w1]
+        let unit = clause_lit(s.clauses[ci], w1)
         let (changed, empty) = narrow_domain_to_lit(mut s, unit, cid)
         if empty { return .Some(cid) }
         if changed {
             s.propagations += 1u64
-            s.prop_queue.push(unit.pkg_id)
+            enqueue_pkg(mut s, unit.pkg_id)
         }
         return .None
     }
 
-    // st1 == 0 && st0 == 2 -> find replacement for w1
     let k: u64 = 0u64
     while k < n_lits {
         if k != w0 && k != w1 {
-            let stk = eval_lit_status(s, s.clauses[ci].lits[k])
-            if stk != 0u8 {
+            let lk = clause_lit(s.clauses[ci], k)
+            if eval_lit_status(s, lk) != 0u8 {
                 s.clauses[ci].w1 = k.to_u32()
-                let new_pkg = s.clauses[ci].lits[k].pkg_id.to_u64()
-                s.watches[new_pkg].push(cid)
+                add_watch(mut s, lk.pkg_id.to_u64(), cid)
                 return .None
             }
         }
         k += 1u64
     }
-    let unit = s.clauses[ci].lits[w0]
+    let unit = clause_lit(s.clauses[ci], w0)
     let (changed, empty) = narrow_domain_to_lit(mut s, unit, cid)
     if empty { return .Some(cid) }
     if changed {
         s.propagations += 1u64
-        s.prop_queue.push(unit.pkg_id)
+        enqueue_pkg(mut s, unit.pkg_id)
     }
     .None
 }
 
 /// Drains the propagation queue until fixpoint or conflict.
 pub fn propagate_all(mut s: BitsetSolver) -> Option<u32> {
-    // Also check initial root unit clauses on first pass
     while s.prop_head < s.prop_queue.len() {
         let pkg_id = s.prop_queue[s.prop_head]
         s.prop_head += 1u64
-        let n_w = s.watches[pkg_id.to_u64()].len()
-        let wi: u64 = 0u64
-        while wi < n_w {
-            let cid = s.watches[pkg_id.to_u64()][wi]
+        let pid = pkg_id.to_u64()
+        s.in_queue[pid] = 0u8
+        let rsn = s.reason_clause[pid]
+        let w_idx = s.watch_head[pid]
+        while w_idx != UNDO_EMPTY_T3 {
+            let entry = s.watch_entries[w_idx.to_u64()]
+            let cid = (entry & 0xFFFF_FFFFu64).to_u32()
+            w_idx = (entry >> 32u64).to_u32()
+            if cid == rsn {
+                continue
+            }
             if propagate_one_clause(mut s, cid) is .Some(conf) {
                 return .Some(conf)
             }
-            wi += 1u64
         }
     }
+    s.prop_queue.clear()
+    s.prop_head = 0u64
     .None
 }
 
-/// Rewinds domain state strictly back to `target_level` (zero allocations).
+/// Rewinds domain state strictly back to `target_level` (zero allocations; reuses scratch vectors).
 pub fn backtrack_to(mut s: BitsetSolver, target_level: u16) {
     while s.undo_words.len() > 0 {
         let last = s.undo_words.len() - 1
@@ -559,12 +650,29 @@ pub fn backtrack_to(mut s: BitsetSolver, target_level: u16) {
         let slot = s.t3_pkg_slot[ut.pkg_id.to_u64()].to_u64()
         s.t3_doms[slot] = ut.snap
     }
+    if (target_level.to_u64()) < s.trail_lim.len() {
+        let keep_trail = s.trail_lim[target_level.to_u64()]
+        let ti = keep_trail
+        while ti < s.trail_pkgs.len() {
+            let pid = s.trail_pkgs[ti].to_u64()
+            s.reason_clause[pid] = UNDO_EMPTY_T3
+            s.pkg_level[pid] = 0u16
+            ti += 1u64
+        }
+        s.trail_pkgs.truncate(keep_trail)
+        s.trail_lim.truncate(target_level.to_u64())
+    }
     while s.decisions.len() > 0 {
         let last = s.decisions.len() - 1
         if s.decisions[last].level <= target_level {
             break
         }
         s.decisions.truncate(last)
+    }
+    let qi = s.prop_head
+    while qi < s.prop_queue.len() {
+        s.in_queue[s.prop_queue[qi].to_u64()] = 0u8
+        qi += 1u64
     }
     s.cur_level = target_level
     s.prop_queue.clear()
@@ -647,6 +755,16 @@ priv fn narrow_to_singleton(mut s: BitsetSolver, pkg_id: u32, bit: u32) -> bool 
 
 priv fn clear_single_bit(mut s: BitsetSolver, pkg_id: u32, bit: u32) -> bool {
     let pid = pkg_id.to_u64()
+    if s.pkgs[pid].tier == TIER_0 {
+        let abs_idx = s.pkg_dom_off[pid]
+        let old = s.dom_words[abs_idx]
+        let nd = old & ~(1u64 << (bit.to_u64() & 63u64))
+        if nd != old {
+            save_word_once(mut s, pkg_id, 0u64, abs_idx)
+            s.dom_words[abs_idx] = nd
+        }
+        return nd != 0u64
+    }
     if s.pkgs[pid].tier == TIER_3 {
         let slot = s.t3_pkg_slot[pid].to_u64()
         let _ = s.t3_doms[slot].remove(bit)
@@ -663,20 +781,38 @@ priv fn clear_single_bit(mut s: BitsetSolver, pkg_id: u32, bit: u32) -> bool {
     count_domain_bits(s, pid) > 0u64
 }
 
-/// Picks the next undecided package (smallest remaining domain > 1; tie-break by VSIDS activity).
+/// Picks the next undecided package (short-circuits singleton TIER_0 domains without popcount;
+/// prioritizes VSIDS activity, tie-broken by smallest remaining domain > 1).
 priv fn pick_branch_pkg(s: BitsetSolver) -> Option<u32> {
     let best_pid: u32 = UNDO_EMPTY_T3
     let best_score: u64 = 0u64
     let best_dom: u64 = std.u64.MAX
+    let n_pkgs = s.pkgs.len()
     let p: u64 = 0u64
-    while p < s.pkgs.len() {
-        let cnt = count_domain_bits(s, p)
-        if cnt > 1u64 {
-            let act = s.activity[p]
-            if act > best_score || (act == best_score && cnt < best_dom) {
-                best_pid = p.to_u32()
-                best_score = act
-                best_dom = cnt
+    while p < n_pkgs {
+        if s.pkgs[p].tier == TIER_0 {
+            let w = s.dom_words[s.pkg_dom_off[p]]
+            // Fast power-of-two / zero short-circuit: singleton or empty domains have `w & (w - 1) == 0`
+            if w != 0u64 && (w & (w - 1u64)) != 0u64 {
+                let act = s.activity[p]
+                if act >= best_score {
+                    let cnt = std.u64.popcount(w)
+                    if act > best_score || cnt < best_dom {
+                        best_pid = p.to_u32()
+                        best_score = act
+                        best_dom = cnt
+                    }
+                }
+            }
+        } else {
+            let cnt = count_domain_bits(s, p)
+            if cnt > 1u64 {
+                let act = s.activity[p]
+                if act > best_score || (act == best_score && cnt < best_dom) {
+                    best_pid = p.to_u32()
+                    best_score = act
+                    best_dom = cnt
+                }
             }
         }
         p += 1u64
@@ -686,8 +822,8 @@ priv fn pick_branch_pkg(s: BitsetSolver) -> Option<u32> {
 
 priv fn build_diagnosis(s: BitsetSolver, conflict_cid: u32) -> UnsatDiagnosis {
     let c = s.clauses[conflict_cid.to_u64()]
-    let p0_name = if c.lits.len() > 0 { s.pkgs[c.lits[0].pkg_id.to_u64()].name } else { "unknown" }
-    let p1_name = if c.lits.len() > 1 { s.pkgs[c.lits[1].pkg_id.to_u64()].name } else { p0_name }
+    let p0_name = if c.n_lits > 0u32 { s.pkgs[c.lit0.pkg_id.to_u64()].name } else { "unknown" }
+    let p1_name = if c.n_lits > 1u32 { s.pkgs[c.lit1.pkg_id.to_u64()].name } else { p0_name }
     UnsatDiagnosis {
         headline: "error: no compatible resolution for `${p0_name}` + `${p1_name}`"
         conflict: "  conflict: ${c.origin_label}"
@@ -700,11 +836,17 @@ priv fn build_diagnosis(s: BitsetSolver, conflict_cid: u32) -> UnsatDiagnosis {
 /// Solves the loaded dependency graph with tiered Bitset-CDCL + chronological/learned
 /// conflict bumping and returns either all selected packages or a 5-line MUS diagnosis.
 pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
-    // Queue all active unit root clauses first
-    for ci in 0..s.clauses.len() {
-        if s.clauses[ci].active && s.clauses[ci].lits.len() == 1 {
-            s.prop_queue.push(s.clauses[ci].lits[0].pkg_id)
+    // Execute all active unary root clauses directly first so root domains narrow immediately
+    // before any watched binary clause is evaluated (eliminating duplicate queue visits).
+    let n_clauses = s.clauses.len()
+    let ci: u64 = 0u64
+    while ci < n_clauses {
+        if s.clauses[ci].active && s.clauses[ci].n_lits == 1u32 {
+            if propagate_one_clause(mut s, ci.to_u32()) is .Some(conf) {
+                return .Unsat(build_diagnosis(s, conf))
+            }
         }
+        ci += 1u64
     }
     let last_conflict: u32 = 0u32
     if propagate_all(mut s) is .Some(conf) {
@@ -713,9 +855,10 @@ pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
 
     loop {
         let .Some(branch_pid) = pick_branch_pkg(s) else {
-            // All packages decided (domain size == 1) -> extract SAT model
-            let out: Vec<SolvedPkg> = []
-            for p in 0..s.pkgs.len() {
+            let n_pkgs = s.pkgs.len()
+            let out: Vec<SolvedPkg> = Vec.with_capacity(n_pkgs)
+            let p: u64 = 0u64
+            while p < n_pkgs {
                 let bit = pick_best_bit(s, p)
                 if bit > 0u32 {
                     let vidx = bit - 1u32
@@ -728,11 +871,13 @@ pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
                         packed: ver.packed
                     })
                 }
+                p += 1u64
             }
             return .Sat(out)
         }
 
         let chosen_bit = pick_best_bit(s, branch_pid.to_u64())
+        s.trail_lim.push(s.trail_pkgs.len())
         s.cur_level = s.cur_level + 1u16
         s.decisions.push(DecisionFrame {
             pkg_id: branch_pid
@@ -740,7 +885,8 @@ pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
             level: s.cur_level
         })
         let _ = narrow_to_singleton(mut s, branch_pid, chosen_bit)
-        s.prop_queue.push(branch_pid)
+        s.reason_clause[branch_pid.to_u64()] = UNDO_EMPTY_T3
+        enqueue_pkg(mut s, branch_pid)
 
         let conf_opt = propagate_all(mut s)
         while conf_opt is .Some(conf_cid) {
@@ -750,8 +896,13 @@ pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
                 return .Unsat(build_diagnosis(s, last_conflict))
             }
             // Bump VSIDS activity of conflicting packages
-            for l in s.clauses[conf_cid.to_u64()].lits {
-                s.activity[l.pkg_id.to_u64()] = s.activity[l.pkg_id.to_u64()] + 8u64
+            let conf_n = s.clauses[conf_cid.to_u64()].n_lits.to_u64()
+            let li: u64 = 0u64
+            while li < conf_n {
+                let l = clause_lit(s.clauses[conf_cid.to_u64()], li)
+                let lpid = l.pkg_id.to_u64()
+                s.activity[lpid] = s.activity[lpid] + 8u64
+                li += 1u64
             }
             // Record derivation marker for proof DAG
             s.derivations.push(Derivation {
@@ -777,7 +928,7 @@ pub fn solve(mut s: BitsetSolver, max_conflicts: u64) -> SolveResult {
                 conf_opt = .Some(conf_cid)
                 continue
             }
-            s.prop_queue.push(top.pkg_id)
+            enqueue_pkg(mut s, top.pkg_id)
             conf_opt = propagate_all(mut s)
         }
     }

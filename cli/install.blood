@@ -93,6 +93,87 @@ priv fn py_relpath_to_module(relpath: str) -> (str, bool) {
     (without_py.replace("/", "."), false)
 }
 
+@derive(Copy)
+priv struct BatchLinkRef {
+    pub mi: u32
+    pub fi: u32
+    pub is_pyc: bool
+    pub pyc_key: [u8; 32]
+}
+
+priv fn last_slash_pos(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_pyc_dest_into(sp_dir: str, py_relpath: str, cache_tag: str, mut out: std.bytes.Bytes) {
+    out.push_str(sp_dir)
+    if !sp_dir.ends_with("/") { out.push_byte(47u8) }
+    let base_len = py_relpath.len() - 3u64
+    if last_slash_pos(py_relpath) is .Some(sl) {
+        out.push_str(py_relpath[0..sl + 1u64])
+        out.push_str("__pycache__/")
+        out.push_str(py_relpath[sl + 1u64..base_len])
+    } else {
+        out.push_str("__pycache__/")
+        out.push_str(py_relpath[0..base_len])
+    }
+    out.push_byte(46u8)
+    out.push_str(cache_tag)
+    out.push_str(".pyc")
+}
+
+@overflow(wrap)
+priv fn hash_prefix128(s: str, n: u64) -> (u64, u64) {
+    let h1: u64 = 0xcbf29ce484222325u64
+    let h2: u64 = 0x9e3779b97f4a7c15u64 ^ n
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i).to_u64()
+        h1 = (h1 ^ b) * 0x100000001b3u64
+        h2 = ((h2 << 5u64) + h2) ^ b
+        i += 1u64
+    }
+    (h1, h2)
+}
+
+priv fn stage_rel_subdir(
+    sp_dir: str,
+    rp: str,
+    rel_len: u64,
+    is_pycache: bool,
+    mut seen_rel: Set<(u64, u64)>,
+    mut seen_dirs: Set<str>,
+    mut dir_buf: std.bytes.Bytes,
+    mut dir_cnt: u32,
+) {
+    let key = hash_prefix128(rp, rel_len)
+    if seen_rel.contains(key) { return }
+    let _ = seen_rel.insert(key)
+    let b = std.bytes.Bytes.with_capacity(sp_dir.len() + rel_len + 16u64)
+    b.push_str(sp_dir)
+    if !sp_dir.ends_with("/") { b.push_byte(47u8) }
+    if rel_len > 0u64 {
+        b.push_str(rp[0..rel_len])
+        if is_pycache { b.push_str("/__pycache__") }
+    } else if is_pycache {
+        b.push_str("__pycache__")
+    }
+    let full = b.to_str() ?? ""
+    if !full.is_empty() && !seen_dirs.contains(full) {
+        dir_buf.push_str(full)
+        dir_buf.push_byte(0u8)
+        dir_cnt += 1u32
+        let _ = seen_dirs.insert(full)
+    }
+}
+
 priv fn pyc_dest_relpath(py_relpath: str, cache_tag: str) -> str {
     let base = py_relpath[0..py_relpath.len() - 3u64]
     if (try base.find("/")).is_ok() {
@@ -121,23 +202,6 @@ priv fn make_dir_once_fast(dir: str, mut seen: Set<str>) needs { std.sys.Fs, IrV
     let _ = seen.insert(dir.clone())
 }
 
-priv fn stage_parent_dir(
-    path: str,
-    mut seen: Set<str>,
-    mut dir_buf: std.bytes.Bytes,
-    mut dir_cnt: u32,
-) {
-    let p_o: Option<str> = try std.path.parent(path)
-    if p_o is .Some(parent) {
-        if !parent.is_empty() && !seen.contains(parent) {
-            let _ = seen.insert(parent.clone())
-            dir_buf.push_str(parent)
-            dir_buf.push_byte(0u8)
-            dir_cnt += 1u32
-        }
-    }
-}
-
 priv fn ensure_parent_cached(path: str, mut seen: Set<str>) needs { std.sys.Fs } fails { CasError } {
     let p_o: Option<str> = try std.path.parent(path)
     if p_o is .Some(parent) {
@@ -159,6 +223,18 @@ priv fn record_disk_ancestors(relpath: str, mut disk_dirs: Set<str>) {
             break
         }
     }
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn sync_dir_best_effort(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
+}
+
+priv fn move_aside_best_effort(dst: str, trash_dir: str, nonce: u64) -> bool needs { std.sys.Fs } {
+    (try vfs_move_aside_to_trash(dst, trash_dir, nonce)).is_ok()
 }
 
 priv fn close_map_logged(move map: std.ReadMap) {
@@ -323,8 +399,10 @@ priv fn ingest_wheel(
         files
     }
     let enc = encode_wheel_manifest(manifest)
-    let _ = try ensure_parent_dir(mpath)
-    let _ = try std.sys.Fs.write_durable(mpath, enc.view_of(), std.os.SyncMode.Stable)
+    if (try ensure_parent_dir(mpath)).is_ok() {
+        let _w = (try std.sys.Fs.write_durable(mpath, enc.view_of(), std.os.SyncMode.Stable)).is_ok()
+        if !_w { return (manifest, false, new_blobs) }
+    }
     (manifest, false, new_blobs)
 }
 
@@ -431,18 +509,33 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
         let pack_hex = bytes32_to_hex(pack_key)
         let cas_pack = cas_irpack_path(opts.cache_dir, pack_hex)
 
-        // Identify package dirs needing on-disk presence (C extensions, data files, .pth).
-        let disk_dirs: Set<str> = Set.new()
-        let py_items: Vec<PyCompileItem> = []
-        let mi: u64 = 0u64
-        while mi < manifests.len() {
-            let m = manifests[mi]
-            for f in m.files {
-                let rp = f.relpath
-                if is_dist_info_path(rp) || is_data_dir_path(rp) { continue }
-                if ends_with_ci_py(rp) {
-                    py_files += 1u64
-                    if !irpack_cache_hit {
+        // Check merged `.irpack` cache FIRST so warm hits do zero `.pyc` BLAKE3 or string work!
+        let cas_pack_st: Option<std.sys.Stat> = try std.sys.Fs.stat(cas_pack)
+        if cas_pack_st is .Some(st) {
+            irpack_cache_hit = true
+            irpack_bytes = st.len
+            let mi: u64 = 0u64
+            while mi < manifests.len() {
+                for f in manifests[mi].files {
+                    let rp = f.relpath
+                    if !is_dist_info_path(rp) && !is_data_dir_path(rp) && ends_with_ci_py(rp) {
+                        py_files += 1u64
+                    }
+                }
+                mi += 1u64
+            }
+        } else {
+            // Cold `.irpack`: identify package dirs needing on-disk presence and ensure `.pyc`s in CAS.
+            let disk_dirs: Set<str> = Set.new()
+            let py_items: Vec<PyCompileItem> = Vec.with_capacity(files_total)
+            let mi: u64 = 0u64
+            while mi < manifests.len() {
+                let m = manifests[mi]
+                for f in m.files {
+                    let rp = f.relpath
+                    if is_dist_info_path(rp) || is_data_dir_path(rp) { continue }
+                    if ends_with_ci_py(rp) {
+                        py_files += 1u64
                         let bhex = bytes32_to_hex(f.blake3)
                         let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
                         let pyc_hex = bytes32_to_hex(pyc_k)
@@ -453,19 +546,13 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                             pyc_key_hex: pyc_hex.clone()
                             pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
                         })
+                    } else {
+                        record_disk_ancestors(rp, mut disk_dirs)
                     }
-                } else {
-                    record_disk_ancestors(rp, mut disk_dirs)
                 }
+                mi += 1u64
             }
-            mi += 1u64
-        }
 
-        let cas_pack_st: Option<std.sys.Stat> = try std.sys.Fs.stat(cas_pack)
-        if cas_pack_st is .Some(st) {
-            irpack_cache_hit = true
-            irpack_bytes = st.len
-        } else {
             let (ph, pc, ps) = ensure_pyc_batch_in_cas(
                 opts.cache_dir, info, 0u8, opts.checked_pyc, py_items.view_of(),
             )?
@@ -532,8 +619,13 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
 
         // Link the single cached `env.irpack` into `.ir_packs/env.irpack`.
         let venv_pack = std.path.join(packs_dir, "env.irpack")
-        let _ = try std.sys.Fs.remove(venv_pack)
-        let lrc = vfs_link_or_clone(cas_pack, venv_pack, cas_cfg.prefer_reflink)
+        let lrc0 = vfs_link_or_clone(cas_pack, venv_pack, cas_cfg.prefer_reflink)
+        let lrc = if lrc0 == -17i32 {
+            let _ = remove_best_effort(venv_pack)
+            vfs_link_or_clone(cas_pack, venv_pack, cas_cfg.prefer_reflink)
+        } else {
+            lrc0
+        }
         if lrc != 0i32 && lrc != 1i32 {
             let raw = std.sys.Fs.read(cas_pack) catch {
                 std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read cas irpack failed: ${kind}" }
@@ -546,42 +638,52 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
 
         // Materialize ONLY hybrid non-.py files (.so/.pyd/data/.pth) and console scripts on disk.
         let use_batch = std.sys.allows_native_watch() && cas_cfg.max_links_cap >= 60_000u64
-        let dir_buf = std.bytes.Bytes.new()
+        let seen_rel: Set<(u64, u64)> = Set.new()
+        let dir_buf = std.bytes.Bytes.with_capacity(2048u64)
         let dir_cnt: u32 = 0u32
-        let pair_buf = std.bytes.Bytes.new()
-        let b_hexes: Vec<str> = []
-        let b_dsts: Vec<str> = []
-        for m in manifests {
-            for f in m.files {
+        let pair_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let refs: Vec<BatchLinkRef> = []
+        let mi: u64 = 0u64
+        while mi < manifests.len() {
+            let m = manifests[mi]
+            let fi: u64 = 0u64
+            while fi < m.files.len() {
+                let f = m.files[fi]
                 let rp = f.relpath
-                if is_dist_info_path(rp) || is_data_dir_path(rp) { continue }
-                if ends_with_ci_py(rp) { continue }
-                let dst = std.path.join(sp_dir, rp)
-                let bhex = bytes32_to_hex(f.blake3)
+                if is_dist_info_path(rp) || is_data_dir_path(rp) || ends_with_ci_py(rp) {
+                    fi += 1u64
+                    continue
+                }
                 if use_batch {
-                    stage_parent_dir(dst, mut seen_dirs, mut dir_buf, mut dir_cnt)
-                    let src = cas_blob_path(opts.cache_dir, bhex, 0u64)
-                    pair_buf.push_str(src)
+                    if last_slash_pos(rp) is .Some(sl) {
+                        stage_rel_subdir(sp_dir, rp, sl, false, mut seen_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
+                    }
+                    push_cas_blob_path0_into(opts.cache_dir, f.blake3, mut pair_buf)
                     pair_buf.push_byte(0u8)
-                    pair_buf.push_str(dst)
+                    pair_buf.push_str(sp_dir)
+                    if !sp_dir.ends_with("/") { pair_buf.push_byte(47u8) }
+                    pair_buf.push_str(rp)
                     pair_buf.push_byte(0u8)
-                    b_hexes.push(bhex)
-                    b_dsts.push(dst)
+                    refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: false, pyc_key: [0u8; 32] })
                 } else {
+                    let dst = std.path.join(sp_dir, rp)
                     ensure_parent_cached(dst, mut seen_dirs)?
+                    let bhex = bytes32_to_hex(f.blake3)
                     cas_link_blob_sharded(opts.cache_dir, bhex, dst, trash_dir, nonce, cas_cfg)?
                     nonce += 1u64
                 }
                 disk_linked += 1u64
+                fi += 1u64
             }
             scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
+            mi += 1u64
         }
-        if use_batch && b_dsts.len() > 0u64 {
+        if use_batch && refs.len() > 0u64 {
             let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
             if mrc != 0i32 {
                 fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
             }
-            let cnt = b_dsts.len()
+            let cnt = refs.len()
             let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
             let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
             if fails < 0i32 {
@@ -591,7 +693,10 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                 let ki: u64 = 0u64
                 while ki < cnt {
                     if st_vec[ki] != 0u8 {
-                        cas_link_blob_sharded(opts.cache_dir, b_hexes[ki], b_dsts[ki], trash_dir, nonce, cas_cfg)?
+                        let r = refs[ki]
+                        let f = manifests[r.mi.to_u64()].files[r.fi.to_u64()]
+                        let dst = std.path.join(sp_dir, f.relpath)
+                        cas_link_blob_sharded(opts.cache_dir, bytes32_to_hex(f.blake3), dst, trash_dir, nonce, cas_cfg)?
                         nonce += 1u64
                     }
                     ki += 1u64
@@ -613,129 +718,206 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
             std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write ir_bootstrap.pth failed: ${kind}" }
         }
     } else {
-        // Classic hardlink/reflink mode with optional zero-spawn warm `.pyc` linking.
+        // Classic hardlink/reflink mode with single-pass optimistic warm `.pyc` batch linking.
         let use_batch = std.sys.allows_native_watch() && cas_cfg.max_links_cap >= 60_000u64
-        let dir_buf = std.bytes.Bytes.with_capacity(8192u64)
-        let dir_cnt: u32 = 0u32
-        let pair_buf = std.bytes.Bytes.with_capacity(files_total * 192u64)
-        let b_hexes: Vec<str> = if use_batch { Vec.with_capacity(files_total) } else { [] }
-        let b_dsts: Vec<str> = if use_batch { Vec.with_capacity(files_total) } else { [] }
-        let py_items: Vec<PyCompileItem> = if opts.compile_bytecode { Vec.with_capacity(files_total) } else { [] }
-        let py_targets: Vec<str> = if opts.compile_bytecode { Vec.with_capacity(files_total) } else { [] }
-        for m in manifests {
-            for f in m.files {
-                let rp = f.relpath
-                if is_data_dir_path(rp) { continue }
-                let dst = std.path.join(sp_dir, rp)
-                let bhex = bytes32_to_hex(f.blake3)
-                let src = cas_blob_path(opts.cache_dir, bhex, 0u64)
-                if use_batch {
-                    stage_parent_dir(dst, mut seen_dirs, mut dir_buf, mut dir_cnt)
-                    pair_buf.push_str(src)
+        if use_batch {
+            let cap_items = if opts.compile_bytecode { files_total * 2u64 } else { files_total }
+            let seen_rel: Set<(u64, u64)> = Set.new()
+            let seen_pyc_rel: Set<(u64, u64)> = Set.new()
+            let dir_buf = std.bytes.Bytes.with_capacity(8192u64)
+            let dir_cnt: u32 = 0u32
+            let pair_buf = std.bytes.Bytes.with_capacity(cap_items * 192u64)
+            let refs: Vec<BatchLinkRef> = Vec.with_capacity(cap_items)
+
+            let mi: u64 = 0u64
+            while mi < manifests.len() {
+                let m = manifests[mi]
+                let fi: u64 = 0u64
+                while fi < m.files.len() {
+                    let f = m.files[fi]
+                    let rp = f.relpath
+                    if is_data_dir_path(rp) {
+                        fi += 1u64
+                        continue
+                    }
+                    let sl_o = last_slash_pos(rp)
+                    if sl_o is .Some(sl) {
+                        stage_rel_subdir(sp_dir, rp, sl, false, mut seen_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
+                    }
+                    push_cas_blob_path0_into(opts.cache_dir, f.blake3, mut pair_buf)
                     pair_buf.push_byte(0u8)
-                    pair_buf.push_str(dst)
+                    pair_buf.push_str(sp_dir)
+                    if !sp_dir.ends_with("/") { pair_buf.push_byte(47u8) }
+                    pair_buf.push_str(rp)
                     pair_buf.push_byte(0u8)
-                    b_hexes.push(bhex.clone())
-                    b_dsts.push(dst)
-                } else {
-                    ensure_parent_cached(dst, mut seen_dirs)?
-                    cas_link_blob_sharded(opts.cache_dir, bhex, dst, trash_dir, nonce, cas_cfg)?
-                    nonce += 1u64
-                }
-                disk_linked += 1u64
-                if ends_with_ci_py(rp) && !is_dist_info_path(rp) {
-                    py_files += 1u64
-                    if opts.compile_bytecode {
-                        let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
-                        let pyc_hex = bytes32_to_hex(pyc_k)
-                        py_items.push(PyCompileItem {
-                            src_blake3: f.blake3
-                            relpath: rp.clone()
-                            src_blob_path: src
-                            pyc_key_hex: pyc_hex.clone()
-                            pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
-                        })
-                        let p_dst = std.path.join(sp_dir, pyc_dest_relpath(rp, info.cache_tag))
-                        if use_batch {
-                            stage_parent_dir(p_dst, mut seen_dirs, mut dir_buf, mut dir_cnt)
+                    refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: false, pyc_key: [0u8; 32] })
+                    disk_linked += 1u64
+
+                    if ends_with_ci_py(rp) && !is_dist_info_path(rp) {
+                        py_files += 1u64
+                        if opts.compile_bytecode {
+                            let rel_len = if sl_o is .Some(sl) { sl } else { 0u64 }
+                            stage_rel_subdir(sp_dir, rp, rel_len, true, mut seen_pyc_rel, mut seen_dirs, mut dir_buf, mut dir_cnt)
+                            let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
+                            push_cas_pyc_path_into(opts.cache_dir, pyc_k, mut pair_buf)
+                            pair_buf.push_byte(0u8)
+                            push_pyc_dest_into(sp_dir, rp, info.cache_tag, mut pair_buf)
+                            pair_buf.push_byte(0u8)
+                            refs.push(BatchLinkRef { mi: mi.to_u32(), fi: fi.to_u32(), is_pyc: true, pyc_key: pyc_k })
+                            disk_linked += 1u64
                         }
-                        py_targets.push(p_dst)
                     }
+                    fi += 1u64
                 }
+                scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
+                mi += 1u64
             }
-            scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
-        }
 
-        if use_batch && b_dsts.len() > 0u64 {
-            let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
-            if mrc != 0i32 {
-                fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
-            }
-            let cnt = b_dsts.len()
-            let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
-            let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
-            if fails < 0i32 {
-                fail CasError.Io { msg: "batch link failed (rc=${fails})" }
-            }
-            if fails > 0i32 {
-                let ki: u64 = 0u64
-                while ki < cnt {
-                    if st_vec[ki] != 0u8 {
-                        cas_link_blob_sharded(opts.cache_dir, b_hexes[ki], b_dsts[ki], trash_dir, nonce, cas_cfg)?
-                        nonce += 1u64
+            if refs.len() > 0u64 {
+                let mrc = vfs_batch_mkdirs_packed(dir_buf.view_of(), dir_cnt)
+                if mrc != 0i32 {
+                    fail CasError.Io { msg: "batch mkdirs failed (rc=${mrc})" }
+                }
+                let cnt = refs.len()
+                let st_vec: Vec<u8> = Vec.filled(cnt, 0u8)
+                let fails = vfs_batch_link_packed(pair_buf.view_of(), cnt.to_u32(), cas_cfg.prefer_reflink, mut st_vec.items.slice_mut(0u64, cnt))
+                if fails < 0i32 {
+                    fail CasError.Io { msg: "batch link failed (rc=${fails})" }
+                }
+                if fails == 0i32 {
+                    if opts.compile_bytecode {
+                        pyc_hits = py_files
                     }
-                    ki += 1u64
-                }
-            }
-        }
-
-        if opts.compile_bytecode && py_items.len() > 0u64 {
-            let (ph, pc, ps) = ensure_pyc_batch_in_cas(
-                opts.cache_dir, info, 0u8, opts.checked_pyc, py_items.view_of(),
-            )?
-            pyc_hits = ph
-            pyc_compiled = pc
-            pyc_spawns = ps
-
-            if use_batch {
-                let pyc_pairs = std.bytes.Bytes.with_capacity(py_items.len() * 200u64)
-                let pi: u64 = 0u64
-                while pi < py_items.len() {
-                    pyc_pairs.push_str(py_items[pi].pyc_cas_path)
-                    pyc_pairs.push_byte(0u8)
-                    pyc_pairs.push_str(py_targets[pi])
-                    pyc_pairs.push_byte(0u8)
-                    pi += 1u64
-                }
-                let pcnt = py_items.len()
-                let pst: Vec<u8> = Vec.filled(pcnt, 0u8)
-                let pfails = vfs_batch_link_packed(pyc_pairs.view_of(), pcnt.to_u32(), cas_cfg.prefer_reflink, mut pst.items.slice_mut(0u64, pcnt))
-                if pfails < 0i32 {
-                    fail CasError.Io { msg: "batch pyc link failed (rc=${pfails})" }
-                }
-                if pfails > 0i32 {
-                    pi = 0u64
-                    while pi < pcnt {
-                        if pst[pi] != 0u8 {
-                            let p_dst = py_targets[pi]
-                            let p_src = py_items[pi].pyc_cas_path
-                            let _ = try vfs_move_aside_to_trash(p_dst, trash_dir, nonce)
-                            let lrc2 = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
-                            if lrc2 != 0i32 && lrc2 != 1i32 {
-                                let raw = std.sys.Fs.read(p_src) catch {
-                                    std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyc failed: ${kind}" }
+                } else {
+                    let missing_py: Vec<PyCompileItem> = []
+                    let missing_targets: Vec<str> = []
+                    let ki: u64 = 0u64
+                    while ki < cnt {
+                        let st_code = st_vec[ki]
+                        if st_code != 0u8 {
+                            let r = refs[ki]
+                            let f = manifests[r.mi.to_u64()].files[r.fi.to_u64()]
+                            if !r.is_pyc {
+                                let dst = std.path.join(sp_dir, f.relpath)
+                                cas_link_blob_sharded(opts.cache_dir, bytes32_to_hex(f.blake3), dst, trash_dir, nonce, cas_cfg)?
+                                nonce += 1u64
+                            } else if st_code == 2u8 {
+                                let bhex = bytes32_to_hex(f.blake3)
+                                let pyc_hex = bytes32_to_hex(r.pyc_key)
+                                missing_py.push(PyCompileItem {
+                                    src_blake3: f.blake3
+                                    relpath: f.relpath.clone()
+                                    src_blob_path: cas_blob_path(opts.cache_dir, bhex, 0u64)
+                                    pyc_key_hex: pyc_hex.clone()
+                                    pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
+                                })
+                                missing_targets.push(std.path.join(sp_dir, pyc_dest_relpath(f.relpath, info.cache_tag)))
+                            } else {
+                                let p_src = cas_pyc_path(opts.cache_dir, bytes32_to_hex(r.pyc_key))
+                                let p_dst = std.path.join(sp_dir, pyc_dest_relpath(f.relpath, info.cache_tag))
+                                let _ = move_aside_best_effort(p_dst, trash_dir, nonce)
+                                let lrc2 = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
+                                if lrc2 != 0i32 && lrc2 != 1i32 {
+                                    let raw = std.sys.Fs.read(p_src) catch {
+                                        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyc failed: ${kind}" }
+                                    }
+                                    std.sys.Fs.write_atomic(p_dst, raw.view_of()) catch {
+                                        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyc failed: ${kind}" }
+                                    }
                                 }
-                                std.sys.Fs.write_atomic(p_dst, raw.view_of()) catch {
-                                    std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyc failed: ${kind}" }
+                                nonce += 1u64
+                            }
+                        }
+                        ki += 1u64
+                    }
+                    if opts.compile_bytecode {
+                        let miss_cnt = missing_py.len()
+                        pyc_hits = py_files - miss_cnt
+                        if miss_cnt > 0u64 {
+                            let (ph2, pc2, ps2) = ensure_pyc_batch_in_cas(
+                                opts.cache_dir, info, 0u8, opts.checked_pyc, missing_py.view_of(),
+                            )?
+                            pyc_hits += ph2
+                            pyc_compiled = pc2
+                            pyc_spawns = ps2
+
+                            let mpairs = std.bytes.Bytes.with_capacity(miss_cnt * 200u64)
+                            let mi2: u64 = 0u64
+                            while mi2 < miss_cnt {
+                                mpairs.push_str(missing_py[mi2].pyc_cas_path)
+                                mpairs.push_byte(0u8)
+                                mpairs.push_str(missing_targets[mi2])
+                                mpairs.push_byte(0u8)
+                                mi2 += 1u64
+                            }
+                            let mst: Vec<u8> = Vec.filled(miss_cnt, 0u8)
+                            let mfails = vfs_batch_link_packed(mpairs.view_of(), miss_cnt.to_u32(), cas_cfg.prefer_reflink, mut mst.items.slice_mut(0u64, miss_cnt))
+                            if mfails < 0i32 {
+                                fail CasError.Io { msg: "batch compiled pyc link failed (rc=${mfails})" }
+                            }
+                            if mfails > 0i32 {
+                                mi2 = 0u64
+                                while mi2 < miss_cnt {
+                                    if mst[mi2] != 0u8 {
+                                        let p_dst = missing_targets[mi2]
+                                        let p_src = missing_py[mi2].pyc_cas_path
+                                        let _ = move_aside_best_effort(p_dst, trash_dir, nonce)
+                                        let lrc2 = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
+                                        if lrc2 != 0i32 && lrc2 != 1i32 {
+                                            let raw = std.sys.Fs.read(p_src) catch {
+                                                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyc failed: ${kind}" }
+                                            }
+                                            std.sys.Fs.write_atomic(p_dst, raw.view_of()) catch {
+                                                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyc failed: ${kind}" }
+                                            }
+                                        }
+                                        nonce += 1u64
+                                    }
+                                    mi2 += 1u64
                                 }
                             }
-                            nonce += 1u64
                         }
-                        pi += 1u64
                     }
                 }
-                disk_linked += pcnt
-            } else {
+            }
+        } else {
+            let py_items: Vec<PyCompileItem> = []
+            let py_targets: Vec<str> = []
+            for m in manifests {
+                for f in m.files {
+                    let rp = f.relpath
+                    if is_data_dir_path(rp) { continue }
+                    let dst = std.path.join(sp_dir, rp)
+                    ensure_parent_cached(dst, mut seen_dirs)?
+                    let bhex = bytes32_to_hex(f.blake3)
+                    cas_link_blob_sharded(opts.cache_dir, bhex, dst, trash_dir, nonce, cas_cfg)?
+                    nonce += 1u64
+                    disk_linked += 1u64
+                    if ends_with_ci_py(rp) && !is_dist_info_path(rp) {
+                        py_files += 1u64
+                        if opts.compile_bytecode {
+                            let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
+                            let pyc_hex = bytes32_to_hex(pyc_k)
+                            py_items.push(PyCompileItem {
+                                src_blake3: f.blake3
+                                relpath: rp.clone()
+                                src_blob_path: cas_blob_path(opts.cache_dir, bhex, 0u64)
+                                pyc_key_hex: pyc_hex.clone()
+                                pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
+                            })
+                            py_targets.push(std.path.join(sp_dir, pyc_dest_relpath(rp, info.cache_tag)))
+                        }
+                    }
+                }
+                scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
+            }
+            if opts.compile_bytecode && py_items.len() > 0u64 {
+                let (ph, pc, ps) = ensure_pyc_batch_in_cas(
+                    opts.cache_dir, info, 0u8, opts.checked_pyc, py_items.view_of(),
+                )?
+                pyc_hits = ph
+                pyc_compiled = pc
+                pyc_spawns = ps
                 let pi: u64 = 0u64
                 while pi < py_items.len() {
                     let p_dst = py_targets[pi]
@@ -743,7 +925,7 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
                     let p_src = py_items[pi].pyc_cas_path
                     let lrc = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
                     if lrc != 0i32 && lrc != 1i32 {
-                        let _ = try vfs_move_aside_to_trash(p_dst, trash_dir, nonce)
+                        let _ = move_aside_best_effort(p_dst, trash_dir, nonce)
                         let lrc2 = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
                         if lrc2 != 0i32 && lrc2 != 1i32 {
                             let raw = std.sys.Fs.read(p_src) catch {
@@ -764,7 +946,7 @@ pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.
 
     // Flush mutated directories before publishing the generation pointer (SimFs crash invariant).
     for d in seen_dirs.items_view() {
-        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))
+        let _ = sync_dir_best_effort(d)
     }
 
     // Durable generation commit record (`.ir/generations/gen-NNNNNN.irg` + `current-gen`).

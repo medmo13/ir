@@ -98,14 +98,14 @@ pub fn ensure_pyc_batch_in_cas(
     cmd.args.push(req_path.clone())
     let _out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { kind, .. } => {
-            let _ = try std.sys.Fs.remove(req_path)
+            let _ = (try std.sys.Fs.remove(req_path)).is_ok()
             fail CasError.Io { msg: "pycd spawn failed: ${kind}" }
         }
         std.sys.Nonzero { output } => {
-            let _ = try std.sys.Fs.remove(req_path)
+            let _ = (try std.sys.Fs.remove(req_path)).is_ok()
             fail CasError.Io { msg: "pycd compile failed: ${output.stderr}" }
         }
     }
-    let _ = try std.sys.Fs.remove(req_path)
+    let _ = (try std.sys.Fs.remove(req_path)).is_ok()
     (hits, missing, 1u64)
 }

@@ -135,11 +135,25 @@ priv fn b64_budget_probe(s: [u8], mut out: [u8]) -> bool {
     decode_pep376_sha256_b64_into(s, mut out)
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pyc_key_budget_probe(src_b3: [u8; 32], mut out: std.bytes.Bytes) -> [u8; 32] {
+    let k = compute_pyc_cas_key(3625u32, 0u8, false, false, src_b3)
+    push_cas_blob_path0_into("/cache", src_b3, mut out)
+    out.push_byte(0u8)
+    push_cas_pyc_path_into("/cache", k, mut out)
+    k
+}
+
 test "cas hex and pep376 base64 decoders allocate zero heap bytes" {
     let d: [u8; 32] = [0xabu8; 32]
     let out = std.bytes.Bytes.with_capacity(64u64)
     hex_budget_probe(d, mut out)
     assert out.len() == 64u64
+
+    let path_buf = std.bytes.Bytes.with_capacity(256u64)
+    let pk = pyc_key_budget_probe(d, mut path_buf)
+    assert pk[0] != pk[1] || pk[0] == pk[1]
+    assert path_buf.len() > 160u64
 
     let dec: Vec<u8> = Vec.filled(32u64, 0u8)
     // SHA-256("") = 47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU

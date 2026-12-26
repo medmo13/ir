@@ -19,7 +19,9 @@
 > **Status & Honest Caveats:** `ir 0.0.15` is built on **Blood `v0.0.22` (pre-alpha)** and has been verified end-to-end on **Linux x86-64 (`ext4`, Python `3.14.4`)**. External TLS, wheel SHA-256 verification, PEP 376 `RECORD` checks, and OCI digests route strictly through audited host libraries (`libcurl.so.4`, `libcrypto.so.3`, `libzstd.so.1`) loaded lazily via `dlopen` — not through unaudited pure-Blood crypto. Windows, macOS, and HPC (`Lustre`/`GPFS`) code paths are designed in `ir.fs.FsCaps` and stubbed/portable, not yet host-benchmarked.
 
 <div align="center">
-  <img src="assets/ir_demo.gif" alt="Infrarouge (ir) terminal demo and measured install race" width="90%" />
+  <img src="assets/ir_stunt_v4.gif" alt="Infrarouge (ir) 20-second blink flash and slow-motion install race" width="90%" />
+  <br />
+  <sub>Full HD with Blood-style sound design: <a href="assets/ir_stunt_v4.mp4"><code>assets/ir_stunt_v4.mp4</code></a></sub>
 </div>
 
 ---
@@ -40,6 +42,10 @@ Installing the same Python wheels across virtual environments repeats two expens
 ---
 
 ## Measured Benchmarks
+
+<div align="center">
+  <img src="assets/flir_thermal_card.png" alt="FLIR thermal benchmark card — pip white-hot, uv orange-hot, ir stone-cold" width="100%" />
+</div>
 
 All figures below come directly from [`bench/final_ir_results.json`](bench/final_ir_results.json) and [`bench/phase2_results.json`](bench/phase2_results.json) (Linux x86-64 `ext4`, Python `3.14.4`, `uv 0.11.19`, Blood `v0.0.22`). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for methodology and reproduction.
 
@@ -67,6 +73,13 @@ All figures below come directly from [`bench/final_ir_results.json`](bench/final
 ---
 
 ## Quick Start
+
+### Prebuilt binary (Linux x86-64)
+
+```sh
+curl -fsSL https://github.com/medmo13/ir/releases/download/v0.0.15/ir-0.0.15-linux-x86_64.tar.gz | tar -xz
+ln -sf ir irx && ./ir --version
+```
 
 ### Build from source (Blood `v0.0.22`)
 

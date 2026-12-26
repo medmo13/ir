@@ -1,0 +1,101 @@
+namespace ir.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn marker_disjoint_budget(a: MarkerExpr, b: MarkerExpr) -> bool {
+    marker_is_disjoint_fast(a, b)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn marker_and_budget(a: MarkerExpr, b: MarkerExpr) -> MarkerExpr {
+    marker_and_fast(a, b)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn marker_match_budget(m: MarkerExpr, t: MarkerTarget) -> bool {
+    marker_matches_target(m, t)
+}
+
+test "pep508 MarkerExpr core, impl, accel, and extra disjointness (zero alloc)" {
+    let arena = new_marker_arena()
+    let m_win = parse_marker(mut arena, "sys_platform == 'win32'")
+    let m_lin = parse_marker(mut arena, "sys_platform == 'linux' and python_version >= '3.12'")
+    let m_cu124 = parse_marker(mut arena, "accel == 'cu124'")
+    let m_cpu = parse_marker(mut arena, "accel == 'cpu'")
+    let m_pypy = parse_marker(mut arena, "platform_python_implementation == 'PyPy'")
+    let m_cpy = parse_marker(mut arena, "platform_python_implementation == 'CPython'")
+
+    assert marker_disjoint_budget(m_win, m_lin)
+    assert marker_disjoint_budget(m_cu124, m_cpu)
+    assert marker_disjoint_budget(m_pypy, m_cpy)
+    assert !marker_disjoint_budget(m_lin, m_cu124)
+
+    let both = marker_and_budget(m_lin, m_cu124)
+    let tgt_ok = MarkerTarget {
+        plat: PLAT_LINUX_GLIBC_X64
+        py_minor: PY_314
+        impl_bit: IMPL_CPYTHON
+        accel_bit: ACCEL_CU124
+        extra_id: 0u32
+    }
+    let tgt_wrong_py = MarkerTarget {
+        plat: PLAT_LINUX_GLIBC_X64
+        py_minor: PY_310
+        impl_bit: IMPL_CPYTHON
+        accel_bit: ACCEL_CU124
+        extra_id: 0u32
+    }
+    let tgt_wrong_accel = MarkerTarget {
+        plat: PLAT_LINUX_GLIBC_X64
+        py_minor: PY_314
+        impl_bit: IMPL_CPYTHON
+        accel_bit: ACCEL_CPU
+        extra_id: 0u32
+    }
+    assert marker_match_budget(both, tgt_ok)
+    assert !marker_match_budget(both, tgt_wrong_py)
+    assert !marker_match_budget(both, tgt_wrong_accel)
+}
+
+test "pep508 never widens extras and preserves ROBDD sound AST spill" {
+    let arena = new_marker_arena()
+    let m_dev = parse_marker(mut arena, "extra == 'dev'")
+    let m_docs = parse_marker(mut arena, "extra == 'docs'")
+    assert m_dev.extra_id != 0u32
+    assert m_docs.extra_id != 0u32
+    assert m_dev.extra_id != m_docs.extra_id
+    assert marker_disjoint_budget(m_dev, m_docs)
+
+    let .Some(ua) = bdd_mk(mut arena, 1u16, BDD_FALSE, BDD_TRUE) else {
+        assert false
+        return
+    }
+    let .Some(ub) = bdd_mk(mut arena, 2u16, BDD_FALSE, BDD_TRUE) else {
+        assert false
+        return
+    }
+    let .Some(uab) = bdd_apply_and(mut arena, ua, ub) else {
+        assert false
+        return
+    }
+    assert uab != BDD_TRUE && uab != BDD_FALSE
+    assert bdd_apply_not(mut arena, BDD_TRUE) is .Some(BDD_FALSE)
+    assert bdd_apply_not(mut arena, BDD_FALSE) is .Some(BDD_TRUE)
+}
+
+test "pep508 handles android, ios, 3.13t, and riscv64 without bit overflow" {
+    let m = MarkerExpr {
+        core: core_or(core_single_bit(PLAT_WASI, PY_314T), core_single_bit(PLAT_LINUX_MUSL_RISCV64, PY_313T))
+        accel: ACCEL_CPU
+        residue: BDD_TRUE
+        extra_id: 0u32
+        impl_mask: IMPL_CPYTHON
+        flags: 0u16
+        reserved: 0u32
+    }
+    let ok1 = MarkerTarget { plat: PLAT_WASI, py_minor: PY_314T, impl_bit: IMPL_CPYTHON, accel_bit: ACCEL_CPU, extra_id: 0u32 }
+    let ok2 = MarkerTarget { plat: PLAT_LINUX_MUSL_RISCV64, py_minor: PY_313T, impl_bit: IMPL_CPYTHON, accel_bit: ACCEL_CPU, extra_id: 0u32 }
+    let no = MarkerTarget { plat: PLAT_WIN_X64, py_minor: PY_314, impl_bit: IMPL_CPYTHON, accel_bit: ACCEL_CPU, extra_id: 0u32 }
+    assert marker_match_budget(m, ok1)
+    assert marker_match_budget(m, ok2)
+    assert !marker_match_budget(m, no)
+}

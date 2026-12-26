@@ -1,0 +1,350 @@
+/// Audited lazy-`dlopen` `libcurl` HTTP transport, PEP 691 JSON Simple Index client,
+/// Zstd-dictionary index cache, and quarantine SHA-256 verified wheel downloader.
+namespace ir
+
+pub extern service IrNetSys {
+    fn ir_net_is_loaded() -> i32 = "ir_net_is_loaded";
+    fn ir_net_http_fetch_to_file(
+        method: std.ffi.CStr,
+        url: std.ffi.CStr,
+        headers_nl: std.ffi.CStr,
+        post_body: [u8],
+        range_str: std.ffi.CStr,
+        timeout_ms: u32,
+        dst_file_path: std.ffi.CStr,
+        mut out_sha256_32: [u8],
+        mut out_hdr_buf: [u8],
+        mut out_hdr_len: u64,
+        mut out_http_status: i64,
+    ) -> i32 = "ir_net_http_fetch_to_file";
+}
+
+pub struct HttpFetchResult {
+    pub status: i64
+    pub sha256: [u8; 32]
+    pub headers: str
+}
+
+pub struct SimpleWheelFile {
+    pub filename: str
+    pub url: str
+    pub sha256_hex: str
+    pub requires_python: str
+    pub yanked: bool
+}
+
+pub fn net_is_loaded() -> bool needs { IrNetSys } {
+    IrNetSys.ir_net_is_loaded() != 0i32
+}
+
+pub fn http_fetch_to_file(
+    method: str,
+    url: str,
+    headers_nl: str,
+    post_body: [u8],
+    range_str: str,
+    timeout_ms: u32,
+    dst_path: str,
+) -> HttpFetchResult needs { IrNetSys } fails { CasError } {
+    let sha_buf: Vec<u8> = Vec.filled(32u64, 0u8)
+    let hdr_buf: Vec<u8> = Vec.filled(16_384u64, 0u8)
+    let hdr_len: u64 = 0u64
+    let status: i64 = 0i64
+
+    let rc: i32 = provide { std.mem.Arena } {
+        let cm_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(method)
+        let cu_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(url)
+        let ch_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(headers_nl)
+        let cr_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(range_str)
+        let cd_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(dst_path)
+        if cm_o is .Some(cm) && cu_o is .Some(cu) && ch_o is .Some(ch) && cr_o is .Some(cr) && cd_o is .Some(cd) {
+            IrNetSys.ir_net_http_fetch_to_file(
+                cm, cu, ch, post_body, cr, timeout_ms, cd,
+                mut sha_buf.items.slice_mut(0u64, 32u64),
+                mut hdr_buf.items.slice_mut(0u64, 16_384u64),
+                mut hdr_len,
+                mut status,
+            )
+        } else {
+            -22i32
+        }
+    }
+    if rc != 0i32 {
+        fail CasError.Io { msg: "http fetch failed for ${url} (rc=${rc}, status=${status})" }
+    }
+    let sha: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        sha[i] = sha_buf[i]
+        i += 1u64
+    }
+    let safe_len = if hdr_len <= 16_384u64 { hdr_len } else { 16_384u64 }
+    let hdr_txt = (try std.text.from_utf8_slice(hdr_buf.view_range(0u64, safe_len))).unwrap_or("")
+    HttpFetchResult { status, sha256: sha, headers: hdr_txt }
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    -1i32
+}
+
+pub fn parse_sha256_hex(hex: str) -> Option<[u8; 32]> {
+    let h = hex.trim()
+    if h.len() != 64u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = hex_val(h.byte(i * 2u64))
+        let lo = hex_val(h.byte(i * 2u64 + 1u64))
+        if hi < 0i32 || lo < 0i32 { return .None }
+        out[i] = ((hi << 4i32) | lo).to_u8()
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn eq_ascii_ci(a: str, b_lower: str) -> bool {
+    if a.len() != b_lower.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let c = a.byte(i)
+        let lo = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lo != b_lower.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn header_value(headers: str, key_lower: str) -> str {
+    for raw in headers.lines() {
+        let line = raw.trim()
+        if (try line.find(":")) is .Ok(col) {
+            let k = line[0..col].trim()
+            if eq_ascii_ci(k, key_lower) {
+                return line[col + 1u64..line.len()].trim()
+            }
+        }
+    }
+    ""
+}
+
+priv fn index_cache_path(cache_dir: str, norm_pkg: str) -> str {
+    let b3 = std.hash.blake3(norm_pkg)
+    let hex = bytes32_to_hex(b3)
+    let pfx = hex[0..2].clone()
+    let d1 = std.path.join(cache_dir, "index/v1")
+    let d2 = std.path.join(d1, pfx)
+    std.path.join(d2, "${norm_pkg}.irzst")
+}
+
+priv fn resolve_url(base_url: str, rel: str) -> str {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.clone()
+    }
+    if rel.starts_with("/") {
+        // Keep scheme://authority from base_url.
+        if (try base_url.find("://")) is .Ok(sp) {
+            let after = sp + 3u64
+            let slash_o: Option<u64> = try base_url.find_from("/", after)
+            let origin = if slash_o is .Some(sl) { base_url[0..sl].clone() } else { base_url.clone() }
+            return "${origin}${rel}"
+        }
+    }
+    if base_url.ends_with("/") { "${base_url}${rel}" } else { "${base_url}/${rel}" }
+}
+
+/// Parses PEP 691 Simple Index JSON (`application/vnd.pypi.simple.v1+json`) into wheel entries.
+pub fn parse_pep691_files(json_bytes: [u8], base_url: str) -> Vec<SimpleWheelFile> {
+    let out: Vec<SimpleWheelFile> = []
+    let cur = std.json.Cursor.new(json_bytes)
+    let files_o: Option<std.json.Cursor> = try cur.field("files")
+    let .Some(files_c) = files_o else { return out }
+    while true {
+        let elem_o: Option<std.json.Cursor> = match try files_c.next_elem() {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let .Some(fc) = elem_o else { break }
+        let fn_o: Option<str> = match try fc.opt_str("filename") {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let url_o: Option<str> = match try fc.opt_str("url") {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        if fn_o is .Some(fname) && url_o is .Some(u) {
+            if !fname.ends_with(".whl") { continue }
+            let sha_hex = ""
+            let ho: Option<std.json.Cursor> = match try fc.opt_field("hashes") {
+                .Ok(v) => v
+                .Err(_) => .None
+            }
+            if ho is .Some(hc) {
+                let so: Option<str> = match try hc.opt_str("sha256") {
+                    .Ok(v) => v
+                    .Err(_) => .None
+                }
+                if so is .Some(sh) { sha_hex = sh }
+            }
+            let req_py = match try fc.opt_str("requires-python") {
+                .Ok(.Some(rp)) => rp
+                _ => ""
+            }
+            let yanked = match try fc.bool_or("yanked", false) {
+                .Ok(y) => y
+                .Err(_) => false
+            }
+            let full_url = resolve_url(base_url, u)
+            out.push(SimpleWheelFile {
+                filename: fname
+                url: full_url
+                sha256_hex: sha_hex
+                requires_python: req_py
+                yanked
+            })
+        }
+    }
+    out
+}
+
+/// Fetches a PEP 691 index page and stores it compressed with `ir`'s 32 KiB Zstd metadata dict.
+pub fn fetch_simple_index(
+    index_url: str,
+    pkg_name: str,
+    cache_dir: str,
+    offline: bool,
+) -> Vec<SimpleWheelFile> needs { std.sys.Fs, IrNetSys } fails { CasError } {
+    let norm = ir.core.normalize_name(pkg_name) catch {
+        ir.core.Pep503Error { .. } => fail CasError.BadRecord { msg: "invalid package name: ${pkg_name}" }
+    }
+    let cpath = index_cache_path(cache_dir, norm)
+    let cached_o: Option<Vec<u8>> = try std.sys.Fs.read(cpath)
+    if offline || cached_o is .Some(_) {
+        if cached_o is .Some(comp) {
+            let dec_o: Option<Vec<u8>> = try ir.core.decompress_index_metadata(comp.view_of(), 33_554_432u64)
+            if dec_o is .Some(raw) {
+                return parse_pep691_files(raw.view_of(), index_url)
+            }
+        }
+        if offline {
+            fail CasError.MissingEntry { path: cpath }
+        }
+    }
+    let trimmed = if index_url.ends_with("/") { index_url[0..index_url.len() - 1u64].clone() } else { index_url.clone() }
+    let url = "${trimmed}/${norm}/"
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir tmp failed: ${kind}" }
+    }
+    let tmp_file = std.path.join(tmp_dir, "idx-${norm}-${std.perf.now_ns()}.json")
+    let empty: [u8] = []
+    let res = http_fetch_to_file(
+        "GET", url, "Accept: application/vnd.pypi.simple.v1+json\nUser-Agent: ir/0.0.12",
+        empty, "", 15_000u32, tmp_file,
+    ) catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp_file)
+            fail e
+        }
+    }
+    if res.status < 200i64 || res.status >= 300i64 {
+        let _ = try std.sys.Fs.remove(tmp_file)
+        fail CasError.Io { msg: "index fetch returned HTTP ${res.status} for ${url}" }
+    }
+    let raw = std.sys.Fs.read(tmp_file) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(tmp_file)
+            fail CasError.Io { msg: "read index temp failed: ${kind}" }
+        }
+    }
+    let _ = try std.sys.Fs.remove(tmp_file)
+    let comp = ir.core.compress_index_metadata(raw.view_of())
+    let _ = try ensure_parent_dir(cpath)
+    let _ = try std.sys.Fs.write_atomic(cpath, comp.view_of())
+    let etag = header_value(res.headers, "etag")
+    if !etag.is_empty() {
+        let _ = try std.sys.Fs.write_atomic("${cpath}.etag", std.bytes.of_str(etag).view_of())
+    }
+    parse_pep691_files(raw.view_of(), url)
+}
+
+/// Downloads a wheel into quarantine, verifies its single-pass audited SHA-256 in constant time,
+/// and promotes it to `<cache_dir>/wheels/<sha256>/<filename>`.
+pub fn fetch_wheel_verified(
+    url: str,
+    filename: str,
+    expected_sha256_hex: str,
+    cache_dir: str,
+) -> str needs { std.sys.Fs, IrNetSys } fails { CasError } {
+    let dst_dir = std.path.join(cache_dir, "wheels/${expected_sha256_hex}")
+    let dst = std.path.join(dst_dir, filename)
+    let ex = (try std.sys.Fs.exists(dst)).unwrap_or(false)
+    if ex && !expected_sha256_hex.is_empty() {
+        return dst
+    }
+
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir tmp failed: ${kind}" }
+    }
+    let part = std.path.join(tmp_dir, "dl-${std.perf.now_ns()}.part")
+    let empty: [u8] = []
+    let res = http_fetch_to_file("GET", url, "User-Agent: ir/0.0.12", empty, "", 60_000u32, part) catch {
+        e => {
+            let _ = try std.sys.Fs.remove(part)
+            fail e
+        }
+    }
+    if res.status < 200i64 || res.status >= 300i64 {
+        let _ = try std.sys.Fs.remove(part)
+        fail CasError.Io { msg: "wheel fetch HTTP ${res.status} for ${url}" }
+    }
+    if !expected_sha256_hex.is_empty() {
+        let .Some(want) = parse_sha256_hex(expected_sha256_hex) else {
+            let _ = try std.sys.Fs.remove(part)
+            fail CasError.BadRecord { msg: "invalid expected sha256 hex" }
+        }
+        if !ct_eq32(res.sha256, want) {
+            let _ = try std.sys.Fs.remove(part)
+            fail CasError.HashMismatch { path: filename.clone() }
+        }
+    }
+    let got_hex = if expected_sha256_hex.is_empty() { bytes32_to_hex(res.sha256) } else { expected_sha256_hex.clone() }
+    let final_dir = std.path.join(cache_dir, "wheels/${got_hex}")
+    let final_path = std.path.join(final_dir, filename)
+    std.sys.Fs.make_dir_all(final_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(part)
+            fail CasError.Io { msg: "mkdir wheel cache failed: ${kind}" }
+        }
+    }
+    std.sys.Fs.rename(part, final_path) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(part)
+            fail CasError.Io { msg: "promote wheel failed: ${kind}" }
+        }
+    }
+    final_path
+}
+
+/// Issues a single-RTT `Range: bytes=-65584` tail probe guarded by RFC 9110 `If-Range`.
+/// Caller MUST check `ir.core.can_use_range_delta(...)` first.
+pub fn fetch_wheel_range_tail(
+    url: str,
+    etag: str,
+    last_modified: str,
+    date_hdr: str,
+    min_age_ok: bool,
+    dst_path: str,
+) -> HttpFetchResult needs { IrNetSys } fails { CasError } {
+    let hdr = "User-Agent: ir/0.0.12"
+    if ir.core.select_if_range_header(etag, last_modified, date_hdr, min_age_ok) is .Some(v) {
+        hdr = "${hdr}\nIf-Range: ${v}"
+    }
+    let empty: [u8] = []
+    let range = "-${ir.core.WHEEL_TAIL_RANGE_BYTES}"
+    http_fetch_to_file("GET", url, hdr, empty, range, 15_000u32, dst_path)?
+}

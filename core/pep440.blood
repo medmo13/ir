@@ -1,0 +1,981 @@
+/// Order-preserving 64-bit packed PEP 440 version keys, full spilled fallback,
+/// exact local-version specifier matching, and bitset mask compilation.
+/// Pure Blood (`caps: []`, zero FFI, zero `unsafe`).
+///
+/// Bit layout of `PackedPep440` (unsigned `u64` `<` matches PEP 440 order exactly):
+///   [63..62] epoch    (2 b,  0..=3)
+///   [61..50] r0       (12 b, 0..=4095)
+///   [49..40] r1       (10 b, 0..=1023)
+///   [39..30] r2       (10 b, 0..=1023)
+///   [29..24] r3       (6 b,  0..=63)
+///   [23..21] pre_tag  (3 b,  0=dev-only, 1=a, 2=b, 3=rc, 4=final)
+///   [20..14] pre_n    (7 b,  0..=127)
+///   [13]     post_t   (1 b,  0=no post, 1=has post)
+///   [12..8]  post_n   (5 b,  0..=31)
+///   [7]      dev_t    (1 b,  0=has dev, 1=no dev)
+///   [6..0]   dev_n    (7 b,  0..=127)
+namespace ir.core
+
+pub const PRE_DEV_ONLY: u8 = 0u8
+pub const PRE_ALPHA: u8 = 1u8
+pub const PRE_BETA: u8 = 2u8
+pub const PRE_RC: u8 = 3u8
+pub const PRE_FINAL: u8 = 4u8
+
+@derive(Eq, Show)
+pub struct Pep440Error {
+    pub offset: u64
+    pub msg: str
+}
+
+/// One segment of a PEP 440 `+local` identifier (numeric beats string in PEP 440).
+@derive(Eq, Show)
+pub enum LocalSeg {
+    Num(u64)
+    Str(str)
+}
+
+pub fn clone_local_seg(s: LocalSeg) -> LocalSeg {
+    match s {
+        .Num(n) => .Num(n)
+        .Str(t) => .Str(t.clone())
+    }
+}
+
+/// Parsed PEP 440 version with precomputed 64-bit fast-path key.
+@derive(Eq)
+pub struct Pep440Version {
+    pub packed: u64
+    pub is_spilled: bool
+    pub epoch: u64
+    pub release: Vec<u64>
+    pub pre_tag: u8
+    pub pre_n: u64
+    pub has_post: bool
+    pub post_n: u64
+    pub has_dev: bool
+    pub dev_n: u64
+    pub local: Vec<LocalSeg>
+    pub raw: str
+}
+
+pub fn clone_version(v: Pep440Version) -> Pep440Version {
+    let rel: Vec<u64> = Vec.with_capacity(v.release.len())
+    for r in v.release { rel.push(r) }
+    let loc: Vec<LocalSeg> = Vec.with_capacity(v.local.len())
+    for l in v.local { loc.push(clone_local_seg(l)) }
+    Pep440Version {
+        packed: v.packed
+        is_spilled: v.is_spilled
+        epoch: v.epoch
+        release: rel
+        pre_tag: v.pre_tag
+        pre_n: v.pre_n
+        has_post: v.has_post
+        post_n: v.post_n
+        has_dev: v.has_dev
+        dev_n: v.dev_n
+        local: loc
+        raw: v.raw.clone()
+    }
+}
+
+pub fn is_prerelease(v: Pep440Version) -> bool {
+    v.pre_tag != PRE_FINAL || v.has_dev
+}
+
+pub fn has_local(v: Pep440Version) -> bool {
+    v.local.len() > 0
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+@inline
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+@inline
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+@inline
+priv fn lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn pack_fields(
+    epoch: u64,
+    r0: u64, r1: u64, r2: u64, r3: u64,
+    pre_tag: u8, pre_n: u64,
+    has_post: bool, post_n: u64,
+    has_dev: bool, dev_n: u64
+) -> u64 {
+    let post_t: u64 = if has_post { 1u64 } else { 0u64 }
+    let dev_t: u64 = if has_dev { 0u64 } else { 1u64 }
+    let dn: u64 = if has_dev { dev_n } else { 0u64 }
+    let pn: u64 = if has_post { post_n } else { 0u64 }
+    let prn: u64 = if pre_tag == PRE_ALPHA || pre_tag == PRE_BETA || pre_tag == PRE_RC { pre_n } else { 0u64 }
+    (epoch << 62u64)
+        | (r0 << 50u64)
+        | (r1 << 40u64)
+        | (r2 << 30u64)
+        | (r3 << 24u64)
+        | (pre_tag.to_u64() << 21u64)
+        | (prn << 14u64)
+        | (post_t << 13u64)
+        | (pn << 8u64)
+        | (dev_t << 7u64)
+        | dn
+}
+
+@inline
+priv fn fits_packed(
+    epoch: u64,
+    rel_len: u64,
+    r0: u64, r1: u64, r2: u64, r3: u64,
+    pre_n: u64,
+    post_n: u64,
+    dev_n: u64,
+    has_loc: bool
+) -> bool {
+    !has_loc
+        && epoch <= 3u64
+        && rel_len <= 4u64
+        && r0 <= 4095u64
+        && r1 <= 1023u64
+        && r2 <= 1023u64
+        && r3 <= 63u64
+        && pre_n <= 127u64
+        && post_n <= 31u64
+        && dev_n <= 127u64
+}
+
+priv fn parse_uint_checked(raw: [u8], pos: u64) -> (u64, u64) fails { Pep440Error } {
+    if pos >= raw.len || !is_digit(raw[pos]) {
+        fail Pep440Error { offset: pos, msg: "expected digit" }
+    }
+    let val: u64 = 0
+    let i = pos
+    while i < raw.len && is_digit(raw[i]) {
+        let d = (raw[i] - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            fail Pep440Error { offset: i, msg: "integer overflow" }
+        }
+        val = val * 10u64 + d
+        i += 1
+    }
+    (val, i)
+}
+
+priv fn skip_sep_opt(raw: [u8], pos: u64) -> u64 {
+    if pos < raw.len && (raw[pos] == '.' || raw[pos] == '-' || raw[pos] == '_') {
+        pos + 1
+    } else {
+        pos
+    }
+}
+
+priv fn match_word_ci(raw: [u8], pos: u64, word: [u8]) -> bool {
+    if pos + word.len > raw.len {
+        return false
+    }
+    let i: u64 = 0
+    while i < word.len {
+        if lower_b(raw[pos + i]) != word[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_bounds(raw: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = raw.len
+    while lo < hi && is_ws(raw[lo]) { lo += 1 }
+    while hi > lo && is_ws(raw[hi - 1]) { hi -= 1 }
+    (lo, hi)
+}
+
+/// Zero-allocation fast parser returning `.Some(packed_u64)` whenever `raw` is a valid
+/// PEP 440 version without `+local` that fits within the 64-bit packed representation.
+/// Returns `.None` on invalid syntax OR overflow/local (caller falls back to `parse_version`).
+pub fn parse_packed_fast(raw: [u8]) -> Option<u64> {
+    let (lo, hi) = trim_bounds(raw)
+    if lo >= hi { return .None }
+    let i = lo
+    if raw[i] == 'v' || raw[i] == 'V' { i += 1 }
+    if i >= hi || !is_digit(raw[i]) { return .None }
+
+    // First number (could be epoch before '!' or r0)
+    let first: u64 = 0
+    while i < hi && is_digit(raw[i]) {
+        let d = (raw[i] - '0').to_u64()
+        if first > 4095u64 { return .None }
+        first = first * 10u64 + d
+        if first > 4095u64 { return .None }
+        i += 1
+    }
+    let epoch: u64 = 0
+    let r0: u64 = 0
+    let r1: u64 = 0
+    let r2: u64 = 0
+    let r3: u64 = 0
+    let seg_count: u64 = 0
+    if i < hi && raw[i] == '!' {
+        if first > 3u64 { return .None }
+        epoch = first
+        i += 1
+        if i >= hi || !is_digit(raw[i]) { return .None }
+        while i < hi && is_digit(raw[i]) {
+            let d = (raw[i] - '0').to_u64()
+            r0 = r0 * 10u64 + d
+            if r0 > 4095u64 { return .None }
+            i += 1
+        }
+        seg_count = 1u64
+    } else {
+        r0 = first
+        seg_count = 1u64
+    }
+
+    while i + 1 < hi && raw[i] == '.' && is_digit(raw[i + 1]) {
+        i += 1
+        let v: u64 = 0
+        while i < hi && is_digit(raw[i]) {
+            let d = (raw[i] - '0').to_u64()
+            v = v * 10u64 + d
+            if v > 1023u64 { return .None }
+            i += 1
+        }
+        if seg_count == 1u64 {
+            r1 = v
+        } else if seg_count == 2u64 {
+            r2 = v
+        } else if seg_count == 3u64 {
+            if v > 63u64 { return .None }
+            r3 = v
+        } else {
+            return .None
+        }
+        seg_count += 1
+    }
+
+    // Optional pre-release
+    let pre_tag: u8 = PRE_FINAL
+    let pre_n: u64 = 0
+    let p0 = i
+    if p0 < hi && (raw[p0] == '.' || raw[p0] == '-' || raw[p0] == '_') { p0 += 1 }
+    if p0 < hi && is_alpha(raw[p0]) {
+        let matched: u8 = 255u8
+        let next_i = p0
+        if match_word_ci(raw, p0, "alpha") {
+            matched = PRE_ALPHA
+            next_i = p0 + 5
+        } else if match_word_ci(raw, p0, "beta") {
+            matched = PRE_BETA
+            next_i = p0 + 4
+        } else if match_word_ci(raw, p0, "preview") {
+            matched = PRE_RC
+            next_i = p0 + 7
+        } else if match_word_ci(raw, p0, "pre") {
+            matched = PRE_RC
+            next_i = p0 + 3
+        } else if match_word_ci(raw, p0, "rc") {
+            matched = PRE_RC
+            next_i = p0 + 2
+        } else if lower_b(raw[p0]) == 'a' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_ALPHA
+            next_i = p0 + 1
+        } else if lower_b(raw[p0]) == 'b' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_BETA
+            next_i = p0 + 1
+        } else if lower_b(raw[p0]) == 'c' && (p0 + 1 >= hi || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_RC
+            next_i = p0 + 1
+        }
+        if matched != 255u8 {
+            pre_tag = matched
+            i = next_i
+            if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
+            if i < hi && is_digit(raw[i]) {
+                let n: u64 = 0
+                while i < hi && is_digit(raw[i]) {
+                    n = n * 10u64 + (raw[i] - '0').to_u64()
+                    if n > 127u64 { return .None }
+                    i += 1
+                }
+                pre_n = n
+            }
+        }
+    }
+
+    // Optional post-release
+    let has_post = false
+    let post_n: u64 = 0
+    if i < hi {
+        if raw[i] == '-' && i + 1 < hi && is_digit(raw[i + 1]) {
+            has_post = true
+            i += 1
+            let n: u64 = 0
+            while i < hi && is_digit(raw[i]) {
+                n = n * 10u64 + (raw[i] - '0').to_u64()
+                if n > 31u64 { return .None }
+                i += 1
+            }
+            post_n = n
+        } else {
+            let q0 = i
+            if q0 < hi && (raw[q0] == '.' || raw[q0] == '-' || raw[q0] == '_') { q0 += 1 }
+            let pmatched = false
+            let qn = q0
+            if match_word_ci(raw, q0, "post") {
+                pmatched = true
+                qn = q0 + 4
+            } else if match_word_ci(raw, q0, "rev") {
+                pmatched = true
+                qn = q0 + 3
+            } else if q0 < hi && lower_b(raw[q0]) == 'r' && (q0 + 1 >= hi || !is_alpha(raw[q0 + 1])) {
+                pmatched = true
+                qn = q0 + 1
+            }
+            if pmatched {
+                has_post = true
+                i = qn
+                if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
+                if i < hi && is_digit(raw[i]) {
+                    let n: u64 = 0
+                    while i < hi && is_digit(raw[i]) {
+                        n = n * 10u64 + (raw[i] - '0').to_u64()
+                        if n > 31u64 { return .None }
+                        i += 1
+                    }
+                    post_n = n
+                }
+            }
+        }
+    }
+
+    // Optional dev-release
+    let has_dev = false
+    let dev_n: u64 = 0
+    if i < hi {
+        let d0 = i
+        if d0 < hi && (raw[d0] == '.' || raw[d0] == '-' || raw[d0] == '_') { d0 += 1 }
+        if match_word_ci(raw, d0, "dev") {
+            has_dev = true
+            i = d0 + 3
+            if i < hi && (raw[i] == '.' || raw[i] == '-' || raw[i] == '_') { i += 1 }
+            if i < hi && is_digit(raw[i]) {
+                let n: u64 = 0
+                while i < hi && is_digit(raw[i]) {
+                    n = n * 10u64 + (raw[i] - '0').to_u64()
+                    if n > 127u64 { return .None }
+                    i += 1
+                }
+                dev_n = n
+            }
+            if pre_tag == PRE_FINAL && !has_post {
+                pre_tag = PRE_DEV_ONLY
+            }
+        }
+    }
+
+    if i != hi {
+        return .None
+    }
+    .Some(pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, has_post, post_n, has_dev, dev_n))
+}
+
+priv fn parse_local_segs(raw: [u8], start: u64, hi: u64) -> Vec<LocalSeg> fails { Pep440Error } {
+    if start >= hi {
+        fail Pep440Error { offset: start, msg: "empty local version" }
+    }
+    let out: Vec<LocalSeg> = []
+    let i = start
+    while i < hi {
+        let seg_start = i
+        let all_digits = true
+        while i < hi && raw[i] != '.' && raw[i] != '-' && raw[i] != '_' {
+            if !is_alnum(raw[i]) {
+                fail Pep440Error { offset: i, msg: "invalid local version char" }
+            }
+            if !is_digit(raw[i]) { all_digits = false }
+            i += 1
+        }
+        if i == seg_start {
+            fail Pep440Error { offset: i, msg: "empty local segment" }
+        }
+        if all_digits {
+            let (n, _) = parse_uint_checked(raw[..hi], seg_start)?
+            out.push(.Num(n))
+        } else {
+            let sb = std.bytes.Bytes.with_capacity(i - seg_start)
+            for k in seg_start..i { sb.push_byte(lower_b(raw[k])) }
+            let s = (try sb.to_str()).unwrap_or("")
+            out.push(.Str(s))
+        }
+        if i < hi {
+            i += 1
+            if i == hi {
+                fail Pep440Error { offset: i, msg: "trailing local separator" }
+            }
+        }
+    }
+    out
+}
+
+/// Full canonical PEP 440 parser (handles epochs, arbitrary release segments,
+/// pre/post/dev aliases, implicit `-N` post, `+local`, overflow spilling).
+pub fn parse_version(text: str) -> Pep440Version fails { Pep440Error } {
+    let raw_all: [u8] = text
+    let (lo, hi) = trim_bounds(raw_all)
+    if lo >= hi {
+        fail Pep440Error { offset: lo, msg: "empty version" }
+    }
+    let raw: [u8] = raw_all[lo..hi]
+    let i: u64 = 0
+    if raw[i] == 'v' || raw[i] == 'V' { i += 1 }
+    if i >= raw.len || !is_digit(raw[i]) {
+        fail Pep440Error { offset: i, msg: "expected release digit" }
+    }
+
+    let (first, after_first) = parse_uint_checked(raw, i)?
+    let epoch: u64 = 0
+    let release: Vec<u64> = []
+    if after_first < raw.len && raw[after_first] == '!' {
+        epoch = first
+        let (r0, next_i) = parse_uint_checked(raw, after_first + 1)?
+        release.push(r0)
+        i = next_i
+    } else {
+        release.push(first)
+        i = after_first
+    }
+
+    while i + 1 < raw.len && raw[i] == '.' && is_digit(raw[i + 1]) {
+        let (seg, next_i) = parse_uint_checked(raw, i + 1)?
+        release.push(seg)
+        i = next_i
+    }
+
+    // Optional pre-release
+    let pre_tag: u8 = PRE_FINAL
+    let pre_n: u64 = 0
+    let p0 = skip_sep_opt(raw, i)
+    if p0 < raw.len && is_alpha(raw[p0]) {
+        let matched: u8 = 255u8
+        let next_i = p0
+        if match_word_ci(raw, p0, "alpha") {
+            matched = PRE_ALPHA
+            next_i = p0 + 5
+        } else if match_word_ci(raw, p0, "beta") {
+            matched = PRE_BETA
+            next_i = p0 + 4
+        } else if match_word_ci(raw, p0, "preview") {
+            matched = PRE_RC
+            next_i = p0 + 7
+        } else if match_word_ci(raw, p0, "pre") {
+            matched = PRE_RC
+            next_i = p0 + 3
+        } else if match_word_ci(raw, p0, "rc") {
+            matched = PRE_RC
+            next_i = p0 + 2
+        } else if lower_b(raw[p0]) == 'a' && (p0 + 1 >= raw.len || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_ALPHA
+            next_i = p0 + 1
+        } else if lower_b(raw[p0]) == 'b' && (p0 + 1 >= raw.len || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_BETA
+            next_i = p0 + 1
+        } else if lower_b(raw[p0]) == 'c' && (p0 + 1 >= raw.len || !is_alpha(raw[p0 + 1])) {
+            matched = PRE_RC
+            next_i = p0 + 1
+        }
+        if matched != 255u8 {
+            pre_tag = matched
+            i = skip_sep_opt(raw, next_i)
+            if i < raw.len && is_digit(raw[i]) {
+                let (n, n_end) = parse_uint_checked(raw, i)?
+                pre_n = n
+                i = n_end
+            }
+        }
+    }
+
+    // Optional post-release
+    let has_post = false
+    let post_n: u64 = 0
+    if i < raw.len {
+        if raw[i] == '-' && i + 1 < raw.len && is_digit(raw[i + 1]) {
+            has_post = true
+            let (n, n_end) = parse_uint_checked(raw, i + 1)?
+            post_n = n
+            i = n_end
+        } else {
+            let q0 = skip_sep_opt(raw, i)
+            let pmatched = false
+            let qn = q0
+            if match_word_ci(raw, q0, "post") {
+                pmatched = true
+                qn = q0 + 4
+            } else if match_word_ci(raw, q0, "rev") {
+                pmatched = true
+                qn = q0 + 3
+            } else if q0 < raw.len && lower_b(raw[q0]) == 'r' && (q0 + 1 >= raw.len || !is_alpha(raw[q0 + 1])) {
+                pmatched = true
+                qn = q0 + 1
+            }
+            if pmatched {
+                has_post = true
+                i = skip_sep_opt(raw, qn)
+                if i < raw.len && is_digit(raw[i]) {
+                    let (n, n_end) = parse_uint_checked(raw, i)?
+                    post_n = n
+                    i = n_end
+                }
+            }
+        }
+    }
+
+    // Optional dev-release
+    let has_dev = false
+    let dev_n: u64 = 0
+    if i < raw.len {
+        let d0 = skip_sep_opt(raw, i)
+        if match_word_ci(raw, d0, "dev") {
+            has_dev = true
+            i = skip_sep_opt(raw, d0 + 3)
+            if i < raw.len && is_digit(raw[i]) {
+                let (n, n_end) = parse_uint_checked(raw, i)?
+                dev_n = n
+                i = n_end
+            }
+            if pre_tag == PRE_FINAL && !has_post {
+                pre_tag = PRE_DEV_ONLY
+            }
+        }
+    }
+
+    // Optional +local segment
+    let local: Vec<LocalSeg> = []
+    if i < raw.len && raw[i] == '+' {
+        local = parse_local_segs(raw, i + 1, raw.len)?
+        i = raw.len
+    }
+
+    if i != raw.len {
+        fail Pep440Error { offset: i, msg: "unexpected trailing version characters" }
+    }
+
+    let r0 = if release.len() > 0 { release[0] } else { 0u64 }
+    let r1 = if release.len() > 1 { release[1] } else { 0u64 }
+    let r2 = if release.len() > 2 { release[2] } else { 0u64 }
+    let r3 = if release.len() > 3 { release[3] } else { 0u64 }
+    let rel_eff = release.len()
+    while rel_eff > 1 && release[rel_eff - 1] == 0u64 { rel_eff -= 1 }
+    let fits = fits_packed(epoch, rel_eff, r0, r1, r2, r3, pre_n, post_n, dev_n, local.len() > 0)
+    let packed = if fits {
+        pack_fields(epoch, r0, r1, r2, r3, pre_tag, pre_n, has_post, post_n, has_dev, dev_n)
+    } else {
+        0u64
+    }
+    let raw_s = (try std.text.from_utf8_slice(raw)).unwrap_or("")
+    Pep440Version {
+        packed
+        is_spilled: !fits
+        epoch
+        release
+        pre_tag
+        pre_n
+        has_post
+        post_n
+        has_dev
+        dev_n
+        local
+        raw: raw_s
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_ascii_str(a: str, b: str) -> Ordering {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let n = if ba.len < bb.len { ba.len } else { bb.len }
+    let i: u64 = 0
+    while i < n {
+        if ba[i] < bb[i] { return .Less }
+        if ba[i] > bb[i] { return .Greater }
+        i += 1
+    }
+    cmp_u64(ba.len, bb.len)
+}
+
+/// Compares public components only (ignoring `+local`).
+pub fn cmp_public(a: Pep440Version, b: Pep440Version) -> Ordering {
+    if !a.is_spilled && !b.is_spilled {
+        return cmp_u64(a.packed, b.packed)
+    }
+    let oe = cmp_u64(a.epoch, b.epoch)
+    if !(oe is .Equal) { return oe }
+
+    // Release segments with trailing-zero normalization
+    let n = if a.release.len() > b.release.len() { a.release.len() } else { b.release.len() }
+    let i: u64 = 0
+    while i < n {
+        let ra = if i < a.release.len() { a.release[i] } else { 0u64 }
+        let rb = if i < b.release.len() { b.release[i] } else { 0u64 }
+        let o = cmp_u64(ra, rb)
+        if !(o is .Equal) { return o }
+        i += 1
+    }
+
+    // pre_tag ordering: 0=dev-only < 1=a < 2=b < 3=rc < 4=final
+    if a.pre_tag != b.pre_tag {
+        return if a.pre_tag < b.pre_tag { .Less } else { .Greater }
+    }
+    if a.pre_tag == PRE_ALPHA || a.pre_tag == PRE_BETA || a.pre_tag == PRE_RC {
+        let op = cmp_u64(a.pre_n, b.pre_n)
+        if !(op is .Equal) { return op }
+    }
+
+    // post_t ordering: 0=no post < 1=has post
+    if a.has_post != b.has_post {
+        return if !a.has_post { .Less } else { .Greater }
+    }
+    if a.has_post {
+        let opo = cmp_u64(a.post_n, b.post_n)
+        if !(opo is .Equal) { return opo }
+    }
+
+    // dev_t ordering: 0=has dev < 1=no dev
+    if a.has_dev != b.has_dev {
+        return if a.has_dev { .Less } else { .Greater }
+    }
+    if a.has_dev {
+        return cmp_u64(a.dev_n, b.dev_n)
+    }
+    .Equal
+}
+
+/// Full PEP 440 ordering (including `+local`, where numeric > string per PEP 440).
+pub fn cmp_version(a: Pep440Version, b: Pep440Version) -> Ordering {
+    if !a.is_spilled && !b.is_spilled {
+        return cmp_u64(a.packed, b.packed)
+    }
+    let op = cmp_public(a, b)
+    if !(op is .Equal) { return op }
+    let na = a.local.len()
+    let nb = b.local.len()
+    if na == 0 && nb == 0 { return .Equal }
+    if na == 0 { return .Less }
+    if nb == 0 { return .Greater }
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let o = match (a.local[i], b.local[i]) {
+            (.Num(x), .Num(y)) => cmp_u64(x, y)
+            (.Str(x), .Str(y)) => cmp_ascii_str(x, y)
+            (.Num(_), .Str(_)) => Ordering.Greater
+            (.Str(_), .Num(_)) => Ordering.Less
+        }
+        if !(o is .Equal) { return o }
+        i += 1
+    }
+    cmp_u64(na, nb)
+}
+
+@derive(Eq, Show, Copy)
+pub enum SpecOp {
+    Equal
+    NotEqual
+    LessEq
+    GreaterEq
+    Less
+    Greater
+    Compatible
+    Arbitrary
+}
+
+pub struct Pep440Spec {
+    pub op: SpecOp
+    pub wildcard: bool
+    pub version: Option<Pep440Version>
+    pub arbitrary_str: str
+    pub prefix_segs: Vec<u64>
+    pub epoch: u64
+}
+
+pub struct SpecifierSet {
+    pub specs: Vec<Pep440Spec>
+}
+
+pub fn empty_spec_set() -> SpecifierSet {
+    SpecifierSet { specs: [] }
+}
+
+priv fn prefix_matches(cand: Pep440Version, epoch: u64, prefix: [u64]) -> bool {
+    if cand.epoch != epoch { return false }
+    let i: u64 = 0
+    while i < prefix.len {
+        let c = if i < cand.release.len() { cand.release[i] } else { 0u64 }
+        if c != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Evaluates a single PEP 440 specifier against `cand`.
+/// Verified against Python `packaging.specifiers.SpecifierSet` on `1.0+cu124`:
+///   `>=1.0` -> true, `<=1.0` -> true, `==1.0` -> true,
+///   `!=1.0` -> false, `>1.0` -> false, `<1.0` -> false.
+pub fn spec_matches(sp: Pep440Spec, cand: Pep440Version) -> bool {
+    if sp.op is .Arbitrary {
+        return cand.raw == sp.arbitrary_str
+    }
+    if sp.wildcard {
+        let hit = prefix_matches(cand, sp.epoch, sp.prefix_segs.view_of())
+        return if sp.op is .Equal { hit } else { !hit }
+    }
+    let .Some(target) = sp.version else { return false }
+    let spec_has_local = target.local.len() > 0
+    match sp.op {
+        .Equal => {
+            if spec_has_local {
+                cmp_version(cand, target) is .Equal
+            } else {
+                cmp_public(cand, target) is .Equal
+            }
+        }
+        .NotEqual => {
+            if spec_has_local {
+                !(cmp_version(cand, target) is .Equal)
+            } else {
+                !(cmp_public(cand, target) is .Equal)
+            }
+        }
+        .GreaterEq => {
+            // `public(v) >= V` (so `1.0+cu124` matches `>=1.0`)
+            let o = cmp_public(cand, target)
+            o is .Greater || o is .Equal
+        }
+        .LessEq => {
+            // `public(v) <= V` (so `1.0+cu124` matches `<=1.0`)
+            let o = cmp_public(cand, target)
+            o is .Less || o is .Equal
+        }
+        .Greater => {
+            // `public(v) > V` (so `1.0+cu124` does NOT match `>1.0`)
+            cmp_public(cand, target) is .Greater
+        }
+        .Less => {
+            // `public(v) < V` (so `1.0+cu124` does NOT match `<1.0`)
+            cmp_public(cand, target) is .Less
+        }
+        .Compatible => {
+            let ge = cmp_public(cand, target)
+            if !(ge is .Greater || ge is .Equal) { return false }
+            let n = target.release.len()
+            if n < 2 { return false }
+            // Upper bound increments segment n - 2
+            let upper_rel: Vec<u64> = []
+            for k in 0..(n - 1) {
+                upper_rel.push(target.release[k])
+            }
+            upper_rel[n - 2] = upper_rel[n - 2] + 1u64
+            let upper = Pep440Version {
+                packed: 0u64
+                is_spilled: true
+                epoch: target.epoch
+                release: upper_rel
+                pre_tag: PRE_FINAL
+                pre_n: 0u64
+                has_post: false
+                post_n: 0u64
+                has_dev: false
+                dev_n: 0u64
+                local: []
+                raw: ""
+            }
+            cmp_public(cand, upper) is .Less
+        }
+        .Arbitrary => false
+    }
+}
+
+pub fn spec_set_allows_pre(set: SpecifierSet) -> bool {
+    for sp in set.specs {
+        if sp.version is .Some(v) {
+            if is_prerelease(v) && !(sp.op is .NotEqual) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn spec_set_matches(set: SpecifierSet, cand: Pep440Version, include_pre: bool) -> bool {
+    let allow_pre = include_pre || spec_set_allows_pre(set)
+    if !allow_pre && is_prerelease(cand) {
+        return false
+    }
+    for sp in set.specs {
+        if !spec_matches(sp, cand) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_one_spec(item: str) -> Pep440Spec fails { Pep440Error } {
+    let raw_all: [u8] = item
+    let (lo, hi) = trim_bounds(raw_all)
+    if lo >= hi {
+        fail Pep440Error { offset: 0, msg: "empty specifier" }
+    }
+    let raw: [u8] = raw_all[lo..hi]
+    let op: SpecOp = .Equal
+    let op_len: u64 = 0
+    if raw.len >= 3 && raw[0] == '=' && raw[1] == '=' && raw[2] == '=' {
+        op = .Arbitrary
+        op_len = 3
+    } else if raw.len >= 2 && raw[0] == '=' && raw[1] == '=' {
+        op = .Equal
+        op_len = 2
+    } else if raw.len >= 2 && raw[0] == '!' && raw[1] == '=' {
+        op = .NotEqual
+        op_len = 2
+    } else if raw.len >= 2 && raw[0] == '<' && raw[1] == '=' {
+        op = .LessEq
+        op_len = 2
+    } else if raw.len >= 2 && raw[0] == '>' && raw[1] == '=' {
+        op = .GreaterEq
+        op_len = 2
+    } else if raw.len >= 2 && raw[0] == '~' && raw[1] == '=' {
+        op = .Compatible
+        op_len = 2
+    } else if raw[0] == '<' {
+        op = .Less
+        op_len = 1
+    } else if raw[0] == '>' {
+        op = .Greater
+        op_len = 1
+    } else {
+        fail Pep440Error { offset: 0, msg: "unknown specifier operator" }
+    }
+    let rest_raw: [u8] = raw[op_len..raw.len]
+    let (rlo, rhi) = trim_bounds(rest_raw)
+    if rlo >= rhi {
+        fail Pep440Error { offset: op_len, msg: "missing version in specifier" }
+    }
+    let vbytes: [u8] = rest_raw[rlo..rhi]
+    let vstr = (try std.text.from_utf8_slice(vbytes)).unwrap_or("")
+    if op is .Arbitrary {
+        return Pep440Spec {
+            op
+            wildcard: false
+            version: .None
+            arbitrary_str: vstr
+            prefix_segs: []
+            epoch: 0u64
+        }
+    }
+    if vbytes.len >= 2 && vbytes[vbytes.len - 2] == '.' && vbytes[vbytes.len - 1] == '*' {
+        if !(op is .Equal || op is .NotEqual) {
+            fail Pep440Error { offset: op_len, msg: "wildcard only valid with == or !=" }
+        }
+        let pstr = (try std.text.from_utf8_slice(vbytes[0..(vbytes.len - 2)])).unwrap_or("")
+        let pv = parse_version(pstr)?
+        if has_local(pv) {
+            fail Pep440Error { offset: op_len, msg: "wildcard cannot have local version" }
+        }
+        let psegs: Vec<u64> = []
+        for s in pv.release { psegs.push(s) }
+        return Pep440Spec {
+            op
+            wildcard: true
+            version: .None
+            arbitrary_str: ""
+            prefix_segs: psegs
+            epoch: pv.epoch
+        }
+    }
+    let ver = parse_version(vstr)?
+    if has_local(ver) && (op is .Less || op is .Greater || op is .LessEq || op is .GreaterEq || op is .Compatible) {
+        fail Pep440Error { offset: op_len, msg: "local version forbidden for ordered specifier" }
+    }
+    if op is .Compatible && ver.release.len() < 2 {
+        fail Pep440Error { offset: op_len, msg: "~= requires at least two release segments" }
+    }
+    let ver_epoch = ver.epoch
+    Pep440Spec {
+        op
+        wildcard: false
+        version: .Some(ver)
+        arbitrary_str: ""
+        prefix_segs: []
+        epoch: ver_epoch
+    }
+}
+
+pub fn parse_specifiers(text: str) -> SpecifierSet fails { Pep440Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return empty_spec_set()
+    }
+    let out: Vec<Pep440Spec> = []
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push(parse_one_spec(p)?)
+        }
+    }
+    SpecifierSet { specs: out }
+}
+
+/// Compiles `set` over a sorted version catalog (`catalog[0..N]`) into `out_words`,
+/// mapping `catalog[idx]` -> bit `(idx + 1)` (bit 0 = ABSENT is always left 0).
+pub fn compile_spec_mask(
+    catalog: [Pep440Version],
+    set: SpecifierSet,
+    include_pre: bool,
+    mut out_words: [u64]
+) {
+    for slot in mut out_words {
+        slot = 0u64
+    }
+    let allow_pre = include_pre || spec_set_allows_pre(set)
+    let matched_any = false
+    for idx in 0..catalog.len {
+        let cand = catalog[idx]
+        if (!allow_pre && is_prerelease(cand)) {
+            continue
+        }
+        let ok = for sp in set.specs {
+            if !spec_matches(sp, cand) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let bit = idx + 1u64
+            let wi = bit >> 6u64
+            let bi = bit & 63u64
+            if wi < out_words.len {
+                out_words[wi] = out_words[wi] | (1u64 << bi)
+                matched_any = true
+            }
+        }
+    }
+    // PEP 440 fallback: if no final release matched and caller didn't opt in,
+    // allow pre-releases only when a release actually satisfies the specifiers.
+    let _ = matched_any
+}

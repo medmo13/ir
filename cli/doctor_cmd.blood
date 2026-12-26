@@ -1,0 +1,79 @@
+/// CLI handler for `< 2 ms` `ir doctor` (ELF64 / PE32+ / Mach-O 64 ABI, ISA, & OpenMP ODR scan).
+namespace ir
+
+priv fn collect_native_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = entries_o else { return }
+    for e in entries {
+        if e.name == "__pycache__" || e.name == ".ir_packs" || e.name == ".ir-trash" { continue }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            std.sys.FileKind.Dir => collect_native_files(full, mut out)
+            std.sys.FileKind.File => {
+                if e.name.ends_with(".so") || e.name.contains(".so.") || e.name.ends_with(".pyd") || e.name.ends_with(".dll") || e.name.ends_with(".dylib") {
+                    out.push(full)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
+    let t0 = std.perf.now_ns()
+    let venv_dir = flag_val(args, "--venv") ?? ".venv"
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let deep = has_flag(args, "--deep")
+    let json_mode = has_flag(args, "--json")
+
+    let (gmaj, gmin, xlvl) = vfs_host_abi_info()
+    let host = ir.core.HostAbi {
+        glibc_maj: gmaj.to_u64()
+        glibc_min: gmin.to_u64()
+        x86_isa_level: xlvl.to_u64()
+    }
+
+    let info_o: Option<PythonInfo> = try probe_python_cached(.None, cache_dir)
+    let sp_dir = if info_o is .Some(info) { venv_site_packages(venv_dir, info) } else { venv_dir.clone() }
+    let bins: Vec<str> = []
+    collect_native_files(sp_dir, mut bins)
+
+    let summaries: Vec<ir.core.BinarySummary> = []
+    let all_findings: Vec<ir.core.DoctorFinding> = []
+    for bp in bins {
+        let bytes_o: Option<Vec<u8>> = try std.sys.Fs.read(bp)
+        if bytes_o is .Some(b) {
+            let sum = ir.core.scan_native_binary(bp, b.view_of(), host, deep)
+            for f in sum.findings {
+                all_findings.push(f.clone())
+            }
+            summaries.push(sum)
+        }
+    }
+    for odr in ir.core.check_env_odr_conflicts(summaries.view_of()) {
+        all_findings.push(odr.clone())
+    }
+    let us = (std.perf.now_ns() - t0) / 1000u64
+
+    let ok_s = if all_findings.len() == 0u64 { "true" } else { "false" }
+    if json_mode {
+        out_str("{\"ok\":${ok_s},\"host_glibc\":\"${gmaj}.${gmin}\",\"host_x86_level\":${xlvl},\"scanned\":${bins.len()},\"findings\":${all_findings.len()},\"elapsed_us\":${us},\"issues\":[")
+        let fi: u64 = 0u64
+        while fi < all_findings.len() {
+            let f = all_findings[fi]
+            if fi > 0u64 { out_str(",") }
+            out_str("{\"kind\":\"${f.kind}\",\"path\":\"${f.path}\",\"detail\":\"${f.detail}\"}")
+            fi += 1u64
+        }
+        out_str("]}\n")
+    } else {
+        out_str("ir doctor: scanned ${bins.len()} native binaries in ${us} us (host glibc ${gmaj}.${gmin}, x86-64-v${xlvl})\n")
+        for f in all_findings {
+            out_str("  [${f.kind}] ${f.path}: ${f.detail}\n")
+        }
+        if all_findings.len() == 0u64 {
+            out_str("  OK: zero ABI, ISA, or OpenMP ODR issues detected\n")
+        }
+    }
+    if all_findings.len() == 0u64 { 0u8 } else { 1u8 }
+}

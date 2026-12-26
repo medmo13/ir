@@ -1,0 +1,210 @@
+namespace ir.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn prop_status_budget(s: BitsetSolver, lit: DomLit) -> u8 {
+    eval_lit_status(s, lit)
+}
+
+priv fn make_simple_vers(raws: [str]) -> Vec<Pep440Version> fails { Pep440Error } {
+    let out: Vec<Pep440Version> = []
+    for r in raws {
+        out.push(parse_version(r)?)
+    }
+    out
+}
+
+test "solver resolves diamond conflict by backtracking cleanly" {
+    let app = new_pkg_catalog("app", make_simple_vers(["1.0"])?, [100u32])
+    let pkg_a = new_pkg_catalog("pkg-a", make_simple_vers(["1.0", "2.0"])?, [100u32, 200u32])
+    let pkg_b = new_pkg_catalog("pkg-b", make_simple_vers(["1.0", "2.0"])?, [100u32, 200u32])
+    let lib = new_pkg_catalog("lib", make_simple_vers(["1.0", "2.0"])?, [100u32, 200u32])
+
+    let s = new_solver([app, pkg_a, pkg_b, lib], marker_true(), default_solve_options())
+    // app==1.0, pkg-a>=1.0, pkg-b>=1.0
+    add_root_req(mut s, 0u32, [1u64 << 1u64], marker_true(), "app==1.0")
+    add_root_req(mut s, 1u32, [(1u64 << 1u64) | (1u64 << 2u64)], marker_true(), "pkg-a>=1.0")
+    add_root_req(mut s, 2u32, [(1u64 << 1u64) | (1u64 << 2u64)], marker_true(), "pkg-b>=1.0")
+    // pkg-a==2.0 requires lib==2.0; pkg-a==1.0 requires lib==1.0
+    add_dep_clause(mut s, 1u32, [1u64 << 2u64], 3u32, [1u64 << 2u64], marker_true(), "pkg-a==2.0 -> lib==2.0")
+    add_dep_clause(mut s, 1u32, [1u64 << 1u64], 3u32, [1u64 << 1u64], marker_true(), "pkg-a==1.0 -> lib==1.0")
+    // pkg-b requires lib==1.0 (forces backtrack on pkg-a from 2.0 -> 1.0!)
+    add_dep_clause(mut s, 2u32, [(1u64 << 1u64) | (1u64 << 2u64)], 3u32, [1u64 << 1u64], marker_true(), "pkg-b -> lib==1.0")
+
+    let res = solve(mut s, 1000u64)
+    assert res is .Sat(_)
+    if res is .Sat(model) {
+        assert model.len() == 4
+        assert model[1].version_raw == "1.0"
+        assert model[3].version_raw == "1.0"
+    }
+}
+
+test "solver minimal-churn keeps locked version over newest" {
+    let app = new_pkg_catalog("app", make_simple_vers(["1.0"])?, [100u32])
+    let req = new_pkg_catalog("requests", make_simple_vers(["2.31.0", "2.32.0", "2.33.0"])?, [100u32, 200u32, 300u32])
+    req.locked_idx = 0u32 // pinned at 2.31.0
+
+    let opts = SolveOptions { minimal_churn: true, exclude_newer_ts: 0u32, max_conflicts: 1000u64 }
+    let s = new_solver([app, req], marker_true(), opts)
+    add_root_req(mut s, 0u32, [1u64 << 1u64], marker_true(), "app==1.0")
+    add_root_req(mut s, 1u32, [(1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64)], marker_true(), "requests>=2.31")
+
+    let res = solve(mut s, 1000u64)
+    if res is .Sat(model) {
+        assert model[1].version_raw == "2.31.0"
+    } else {
+        assert false
+    }
+}
+
+test "solver botocore-scale T2 (N=3000) trigger compression solves cleanly" {
+    let n: u64 = 3000u64
+    let b_vers: Vec<Pep440Version> = Vec.with_capacity(n)
+    let b_ts: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let major = 1u64 + (i / 1000u64)
+        let minor = (i / 50u64) % 20u64
+        let patch = i % 50u64
+        b_vers.push(parse_version("${major}.${minor}.${patch}")?)
+        b_ts.push((1_000_000u64 + i * 3600u64).to_u32())
+    }
+    let botocore = new_pkg_catalog("botocore", b_vers, b_ts)
+    let jmespath = new_pkg_catalog("jmespath", make_simple_vers(["0.9.0", "1.0.1"])?, [100u32, 200u32])
+    assert botocore.tier == TIER_2
+    assert botocore.word_len == 47u64
+
+    let s = new_solver([botocore, jmespath], marker_true(), default_solve_options())
+    let all_b: Vec<u64> = Vec.filled(47u64, std.u64.MAX)
+    all_b[0] = all_b[0] & ~1u64
+    add_root_req(mut s, 0u32, all_b.view_of(), marker_true(), "botocore>=1.0")
+    // One compressed clause covers ALL 3,000 botocore versions!
+    add_dep_clause(mut s, 0u32, all_b.view_of(), 1u32, [1u64 << 2u64], marker_true(), "botocore -> jmespath==1.0.1")
+
+    let res = solve(mut s, 5000u64)
+    if res is .Sat(model) {
+        assert model.len() == 2
+        assert model[0].version_idx == 2999u32
+        assert model[1].version_raw == "1.0.1"
+    } else {
+        assert false
+    }
+}
+
+test "solver emits 5-line UNSAT diagnosis on incompatible pins" {
+    let pkg_a = new_pkg_catalog("pkg-a", make_simple_vers(["1.0", "2.0"])?, [10u32, 20u32])
+    let np = new_pkg_catalog("numpy", make_simple_vers(["1.24.4", "2.0.0"])?, [10u32, 20u32])
+    let s = new_solver([pkg_a, np], marker_true(), default_solve_options())
+    add_root_req(mut s, 0u32, [1u64 << 2u64], marker_true(), "pkg-a==2.0")
+    add_root_req(mut s, 1u32, [1u64 << 1u64], marker_true(), "numpy==1.24.4")
+    add_dep_clause(mut s, 0u32, [1u64 << 2u64], 1u32, [1u64 << 2u64], marker_true(), "pkg-a==2.0 requires numpy>=2.0")
+
+    let res = solve(mut s, 100u64)
+    assert res is .Unsat(_)
+    if res is .Unsat(d) {
+        assert d.headline.contains("error:")
+        assert d.conflict.contains("conflict:")
+        assert d.fix1.contains("fix 1:")
+        assert d.fix2.contains("fix 2:")
+    }
+}
+
+test "solver literal status check obeys zero-alloc budget" {
+    let a = new_pkg_catalog("a", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let s = new_solver([a], marker_true(), default_solve_options())
+    add_root_req(mut s, 0u32, [1u64 << 1u64], marker_true(), "a==1.0")
+    let lit = s.clauses[0].lits[0]
+    let st = prop_status_budget(s, lit)
+    assert st == 2u8
+}
+
+priv fn mask_allows(mask: u64, bit: u64) -> bool {
+    ((mask >> bit) & 1u64) != 0u64
+}
+
+test "solver matches brute-force oracle on random graphs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 4 packages, each has 2 versions -> bit 0 = ABSENT, bit 1 = 1.0, bit 2 = 2.0 (3^4 = 81 total states)
+    let p0 = new_pkg_catalog("p0", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let p1 = new_pkg_catalog("p1", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let p2 = new_pkg_catalog("p2", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let p3 = new_pkg_catalog("p3", make_simple_vers(["1.0", "2.0"])?, [1u32, 2u32])
+    let s = new_solver([p0, p1, p2, p3], marker_true(), default_solve_options())
+
+    let root_mask = 2u64 | ((t.pick(2) * 4u64))   // always includes v1 or {v1,v2}
+    if root_mask == 2u64 {
+        root_mask = (t.pick(2) + 1u64) << 1u64
+    }
+    let root_pkg = t.pick(2).to_u32()
+    let r_masks: Vec<u64> = [7u64, 7u64, 7u64, 7u64]
+    r_masks[root_pkg.to_u64()] = root_mask & ~1u64
+    add_root_req(mut s, root_pkg, [r_masks[root_pkg.to_u64()]], marker_true(), "rand-root")
+
+    let n_edges = t.pick(5) + 1u64
+    let e_src: Vec<u64> = []
+    let e_trig: Vec<u64> = []
+    let e_dst: Vec<u64> = []
+    let e_req: Vec<u64> = []
+    for _ in 0..n_edges {
+        let src = t.pick(3)
+        let dst = src + 1u64 + t.pick(3u64 - src)
+        let trig_choice = t.pick(3)
+        let trig: u64 = if trig_choice == 0u64 { 2u64 } else if trig_choice == 1u64 { 4u64 } else { 6u64 }
+        let req_choice = t.pick(4)
+        let req: u64 = if req_choice == 0u64 { 2u64 } else if req_choice == 1u64 { 4u64 } else if req_choice == 2u64 { 6u64 } else { 1u64 }
+        e_src.push(src)
+        e_trig.push(trig)
+        e_dst.push(dst)
+        e_req.push(req)
+        add_dep_clause(mut s, src.to_u32(), [trig], dst.to_u32(), [req], marker_true(), "rand-edge")
+    }
+
+    // Brute-force oracle over all 3^4 = 81 assignments
+    let oracle_sat = false
+    for b0 in 0..3u64 {
+        if !mask_allows(r_masks[0], b0) { continue }
+        for b1 in 0..3u64 {
+            if !mask_allows(r_masks[1], b1) { continue }
+            for b2 in 0..3u64 {
+                if !mask_allows(r_masks[2], b2) { continue }
+                for b3 in 0..3u64 {
+                    if !mask_allows(r_masks[3], b3) { continue }
+                    let assign: Vec<u64> = [b0, b1, b2, b3]
+                    let ok = for ei in 0..e_src.len() {
+                        let sb = assign[e_src[ei]]
+                        let db = assign[e_dst[ei]]
+                        if mask_allows(e_trig[ei], sb) && !mask_allows(e_req[ei], db) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        oracle_sat = true
+                    }
+                }
+            }
+        }
+    }
+
+    let res = solve(mut s, 500u64)
+    match res {
+        .Sat(model) => {
+            assert oracle_sat
+            let got: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+            for sp in model {
+                got[sp.pkg_id.to_u64()] = (sp.version_idx + 1u32).to_u64()
+            }
+            for pi in 0..4u64 {
+                assert mask_allows(r_masks[pi], got[pi])
+            }
+            for ei in 0..e_src.len() {
+                if mask_allows(e_trig[ei], got[e_src[ei]]) {
+                    assert mask_allows(e_req[ei], got[e_dst[ei]])
+                }
+            }
+        }
+        .Unsat(_) => {
+            assert !oracle_sat
+        }
+    }
+}

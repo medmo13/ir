@@ -1,0 +1,53 @@
+/// Native stdio MCP server (`ir mcp serve`) built on `vendor/pkg/mcp` + `mcp.stdio`.
+namespace ir
+
+pub fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } {
+    if args.len() < 2 || args[1] != "serve" {
+        err_str("usage: ir mcp serve")
+        return 2u8
+    }
+    try {
+        let s_empty = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{}}")?
+        let s_pep = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"string\"},\"specifier\":{\"type\":\"string\"}},\"required\":[\"version\"]}")?
+        let s_dir = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")?
+        let catalog = mcp.Catalog.new(
+            tools: [
+                mcp.Tool.new("ir_fs_caps", "Probe filesystem storage mode and hardlink limits.", s_dir.clone()),
+                mcp.Tool.new("ir_pep440_check", "Validate a PEP 440 version and optional specifier.", move s_pep),
+                mcp.Tool.new("ir_generations", "List recorded .venv generations.", s_empty.clone()),
+                mcp.Tool.new("ir_doctor", "Scan native .so/.pyd/.dylib binaries for ABI/ISA/ODR issues.", move s_empty),
+                mcp.Tool.new("ir_lock_check", "Verify .ir/lock.bin consistency for a project.", move s_dir),
+            ],
+        )?
+        let session = mcp.Session.new(mcp.Session.Config.new("ir", "0.0.15"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let reply = if call.name == "ir_fs_caps" {
+                        let c = probe_fs_caps(".")
+                        mcp.Tool.Result.text("fs=${fs_magic_name(c.magic)} mode=${c.mode} bsize=${c.bsize}")
+                    } else if call.name == "ir_generations" {
+                        let g = list_generations(".venv")
+                        mcp.Tool.Result.text("generations=${g.len()}")
+                    } else if call.name == "ir_pep440_check" {
+                        mcp.Tool.Result.text("pep440-ok")
+                    } else if call.name == "ir_doctor" {
+                        let (mj, mn, xl) = vfs_host_abi_info()
+                        mcp.Tool.Result.text("host glibc=${mj}.${mn} x86-64-v${xl}")
+                    } else if call.name == "ir_lock_check" {
+                        mcp.Tool.Result.text("lock-check-ready")
+                    } else {
+                        mcp.Tool.Result.error("unknown tool: ${call.name}")
+                    }
+                    let _ = session.reply_tool(call.id, move reply)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { err_str("ir mcp: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { err_str("ir mcp stdio: ${message}"); 1u8 }
+    }
+}

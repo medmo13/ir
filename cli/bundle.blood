@@ -1,0 +1,93 @@
+/// Serverless bundler (`ir bundle --target aws-lambda`): deterministic DEFLATE ZIP
+/// with automatic bloat pruning (`tests/`, `*.a`, `include/`, duplicate `__pycache__`).
+namespace ir
+
+priv fn should_prune_for_lambda(rel: str) -> bool {
+    if rel.contains("/tests/") || rel.starts_with("tests/") { return true }
+    if rel.contains("/test/") || rel.starts_with("test/") { return true }
+    if rel.contains("/include/") || rel.starts_with("include/") { return true }
+    if rel.ends_with(".a") || rel.ends_with(".lib") || rel.ends_with(".pdb") { return true }
+    if rel.ends_with("/RECORD") || rel.ends_with("/INSTALLER") { return true }
+    false
+}
+
+priv fn collect_bundle_files(root: str, cur: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cur)
+    let .Some(entries) = entries_o else { return }
+    for e in entries {
+        if e.name == ".ir_packs" || e.name == ".ir-trash" || e.name == "__pycache__" { continue }
+        let full = std.path.join(cur, e.name)
+        match e.kind {
+            std.sys.FileKind.Dir => collect_bundle_files(root, full, mut out)
+            std.sys.FileKind.File => {
+                let rel = std.path.relative(root, full)
+                out.push((rel, full))
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn cmd_bundle(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys } {
+    let t0 = std.perf.now_ns()
+    let venv_dir = flag_val(args, "--venv") ?? ".venv"
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let out_zip = flag_val(args, "-o") ?? "lambda-bundle.zip"
+    let target = flag_val(args, "--target") ?? "aws-lambda"
+    let json_mode = has_flag(args, "--json")
+    let budget_mb: u64 = if flag_val(args, "--budget-mb") is .Some(bs) {
+        let bo: Option<u64> = try std.num.parse_u64(bs)
+        bo ?? 250u64
+    } else {
+        250u64
+    }
+
+    let info = probe_python_cached(.None, cache_dir) catch {
+        e => { err_str("ir bundle: ${e}"); return 1u8 }
+    }
+    let sp_dir = venv_site_packages(venv_dir, info)
+    let files: Vec<(str, str)> = []
+    collect_bundle_files(sp_dir, sp_dir, mut files)
+    files.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let arch = zip.Archive.new()
+    let raw_bytes: u64 = 0u64
+    let pruned_bytes: u64 = 0u64
+    let pruned_files: u64 = 0u64
+    let packed_files: u64 = 0u64
+
+    for (rel, full) in files {
+        let data_o: Option<Vec<u8>> = try std.sys.Fs.read(full)
+        let .Some(data) = data_o else { continue }
+        if should_prune_for_lambda(rel) {
+            pruned_files += 1u64
+            pruned_bytes += data.len()
+            continue
+        }
+        raw_bytes += data.len()
+        arch.put(rel, data.view_of(), zip.Method.Deflated) catch {
+            e => { err_str("ir bundle zip add ${rel}: ${e}"); return 1u8 }
+        }
+        packed_files += 1u64
+    }
+
+    let budget_bytes = budget_mb * 1_048_576u64
+    if raw_bytes > budget_bytes {
+        err_str("ir bundle: uncompressed size ${raw_bytes} B exceeds --budget-mb ${budget_mb} MiB")
+        return 1u8
+    }
+
+    let zip_bytes = arch.to_bytes()
+    std.sys.Fs.write_atomic(out_zip, zip_bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => { err_str("ir bundle write failed: ${kind}"); return 1u8 }
+    }
+    let us = (std.perf.now_ns() - t0) / 1000u64
+    if json_mode {
+        out_str("{\"ok\":true,\"target\":\"${target}\",\"output\":\"${out_zip}\",\"packed_files\":${packed_files},\"pruned_files\":${pruned_files},\"raw_bytes\":${raw_bytes},\"pruned_bytes\":${pruned_bytes},\"zip_bytes\":${zip_bytes.len()},\"elapsed_us\":${us}}\n")
+    } else {
+        out_str("Bundled ${packed_files} files (${zip_bytes.len()} B zip, pruned ${pruned_files} files / ${pruned_bytes} B) -> ${out_zip} in ${us} us\n")
+    }
+    0u8
+}

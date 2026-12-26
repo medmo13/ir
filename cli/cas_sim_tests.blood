@@ -1,0 +1,172 @@
+/// `std.sys.SimFs` power-loss crash proofs (`sim_fs_cut_sweep`), NTFS `1142` sharding proof,
+/// zero-alloc `@budget` hex/base64 tests, and PEP 376 `RECORD` tamper rejection tests.
+namespace ir
+
+priv fn sample_payload_old() -> Vec<u8> { std.bytes.of_str("print('v1')\n") }
+priv fn sample_payload_new() -> Vec<u8> { std.bytes.of_str("print('v2-durable-commit')\n") }
+
+priv fn cas_cut_setup() needs { std.sys.Fs, IrVfsSys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cache")?
+    std.sys.Fs.make_dir_all("/venv/site-packages")?
+    std.sys.Fs.make_dir_all("/venv/.ir")?
+    std.sys.Fs.make_dir_all("/venv/.ir-trash")?
+    let old_b = sample_payload_old()
+    let (h, _p) = cas_put_blob_durable("/cache", old_b.view_of()) catch {
+        _ => fail std.sys.io_of(std.os.EIO, "/cache")
+    }
+    let hex = bytes32_to_hex(h)
+    cas_link_blob_sharded("/cache", hex, "/venv/site-packages/mod.py", "/venv/.ir-trash", 1u64, CasConfig {}) catch {
+        _ => fail std.sys.io_of(std.os.EIO, "/venv/site-packages/mod.py")
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/venv/site-packages"))?
+    std.sys.Fs.write_durable("/venv/.ir/current-gen", std.bytes.of_str("gen-1:${hex}").view_of(), std.os.SyncMode.Stable)?
+}
+
+priv fn cas_cut_durable_run() needs { std.sys.Fs, IrVfsSys } fails { std.sys.IoError } {
+    let new_b = sample_payload_new()
+    let (h, _p) = cas_put_blob_durable("/cache", new_b.view_of()) catch {
+        _ => fail std.sys.io_of(std.os.EIO, "/cache")
+    }
+    let hex = bytes32_to_hex(h)
+    let gen2_path = "/venv/site-packages/mod_v2.py"
+    cas_link_blob_sharded("/cache", hex, gen2_path, "/venv/.ir-trash", 2u64, CasConfig {}) catch {
+        _ => fail std.sys.io_of(std.os.EIO, gen2_path)
+    }
+    // Flush target directory entry BEFORE publishing the generation pointer in `.ir/`.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/venv/site-packages"))?
+    std.sys.Fs.write_durable("/venv/.ir/current-gen", std.bytes.of_str("gen-2:${hex}").view_of(), std.os.SyncMode.Stable)?
+}
+
+priv fn cas_cut_verify() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gen_txt = std.sys.Fs.read_text("/venv/.ir/current-gen") catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    if gen_txt.starts_with("gen-1:") {
+        let got = std.sys.Fs.read("/venv/site-packages/mod.py")?
+        return got == sample_payload_old()
+    }
+    if gen_txt.starts_with("gen-2:") {
+        let got = std.sys.Fs.read("/venv/site-packages/mod_v2.py")?
+        return got == sample_payload_new()
+    }
+    false
+}
+
+priv fn broken_inplace_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/venv/.ir/current-gen", std.sys.OpenHow.Truncate)?
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str("gen-2:unflushed-torn-payload").view_of())
+    std.sys.Fs.close(move fd)?
+    if w is .Err(e) { fail e }
+}
+
+priv layer CasCommitCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, IrVfsSys } {
+    fn setup() fails { std.sys.IoError } { cas_cut_setup()? }
+    fn run() fails { std.sys.IoError } { cas_cut_durable_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cas_cut_verify()? }
+}
+
+priv layer BrokenInplaceCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, IrVfsSys } {
+    fn setup() fails { std.sys.IoError } { cas_cut_setup()? }
+    fn run() fails { std.sys.IoError } { broken_inplace_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cas_cut_verify()? }
+}
+
+test "cas durable commit survives sim_fs_cut_sweep across all power-loss seeds" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, IrVfsSys, CasCommitCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 4u64 && sweep.checks() > sweep.edges() * 2u64
+}
+
+test "sim_fs_cut_sweep rejects an unflushed in-place generation overwrite" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, IrVfsSys, BrokenInplaceCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert !sweep.passed()
+}
+
+test "cas hardlink sharding rolls over cleanly at max_links_cap (NTFS 1142 model)" {
+    let ok: bool = provide { std.sys.MemFs, IrVfsSys } {
+        let data = std.bytes.of_str("shared-module-bytes\n")
+        let put_r = try cas_put_blob_durable("/cache", data.view_of())
+        if put_r is .Ok((h, _p)) {
+            let hex = bytes32_to_hex(h)
+            let cfg = CasConfig { max_links_cap: 3u64, prefer_reflink: false }
+            let mk_r = try std.sys.Fs.make_dir_all("/venvs")
+            if mk_r is .Err(_) { false } else {
+                let all_ok = true
+                let i: u64 = 0u64
+                while i < 10u64 {
+                    let dst = "/venvs/v${i}.py"
+                    let lr = try cas_link_blob_sharded("/cache", hex, dst, "/trash", i, cfg)
+                    if lr is .Err(_) { all_ok = false; break }
+                    let gr = try std.sys.Fs.read(dst)
+                    if gr is .Ok(got) {
+                        if got != data { all_ok = false; break }
+                    } else { all_ok = false; break }
+                    i += 1u64
+                }
+                let s1 = cas_blob_path("/cache", hex, 1u64)
+                let s2 = cas_blob_path("/cache", hex, 2u64)
+                let s3 = cas_blob_path("/cache", hex, 3u64)
+                let e1 = (try std.sys.Fs.exists(s1)).unwrap_or(false)
+                let e2 = (try std.sys.Fs.exists(s2)).unwrap_or(false)
+                let e3 = (try std.sys.Fs.exists(s3)).unwrap_or(false)
+                all_ok && e1 && e2 && e3
+            }
+        } else {
+            false
+        }
+    }
+    assert ok
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hex_budget_probe(digest: [u8; 32], mut out: std.bytes.Bytes) {
+    bytes32_to_hex_into(digest, mut out)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn b64_budget_probe(s: [u8], mut out: [u8]) -> bool {
+    decode_pep376_sha256_b64_into(s, mut out)
+}
+
+test "cas hex and pep376 base64 decoders allocate zero heap bytes" {
+    let d: [u8; 32] = [0xabu8; 32]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    hex_budget_probe(d, mut out)
+    assert out.len() == 64u64
+
+    let dec: Vec<u8> = Vec.filled(32u64, 0u8)
+    // SHA-256("") = 47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU
+    let ok = b64_budget_probe("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", mut dec.items.slice_mut(0u64, 32u64))
+    assert ok
+    assert dec[0] == 0xe3u8 && dec[1] == 0xb0u8 && dec[31] == 0x55u8
+}
+
+test "audited pep376 record verification passes valid payload and blocks tampering" {
+    let rec_txt = "pkg/a.py,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0\npkg-1.0.dist-info/RECORD,,\n"
+    let recs = parse_pep376_record(rec_txt, "pkg-1.0.dist-info/RECORD") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let empty: [u8] = []
+    let good = provide { IrVfsSys } { try verify_record_entry_bytes(recs, "pkg/a.py", empty) }
+    assert good is .Ok(_)
+
+    let bad_bytes = std.bytes.of_str("tampered")
+    assert provide { IrVfsSys } { try verify_record_entry_bytes(recs, "pkg/a.py", bad_bytes.view_of()) } is .Err(_)
+    assert provide { IrVfsSys } { try verify_record_entry_bytes(recs, "pkg/stowaway.py", empty) } is .Err(_)
+
+    // Reject path traversal & weak hash algorithms.
+    let trav = "../evil.py,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0\n"
+    assert (try parse_pep376_record(trav, "x.dist-info/RECORD")) is .Err(_)
+    let md5 = "pkg/a.py,md5=d41d8cd98f00b204e9800998ecf8427e,0\n"
+    assert (try parse_pep376_record(md5, "x.dist-info/RECORD")) is .Err(_)
+}

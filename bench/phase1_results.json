@@ -1,0 +1,82 @@
+{
+  "host": "Linux x86_64",
+  "ir_version": "ir 0.1.0 (Blood 0.0.22)",
+  "uv_version": "uv 0.11.19 (x86_64-unknown-linux-gnu)",
+  "binary_bytes": {
+    "ir": 912632,
+    "uv": 60184464
+  },
+  "lock_check": {
+    "30": {
+      "uv_accepted": true,
+      "uv_stderr": "",
+      "uv_lock_bytes": 6056,
+      "ir_lock_bin_bytes": 3662,
+      "ir_median_ms": 1.9547789999999998,
+      "ir_frozen_median_ms": 1.911891,
+      "uv_median_ms": 20.689461,
+      "ir_rss_kib": 2276,
+      "uv_rss_kib": 31256
+    },
+    "100": {
+      "uv_accepted": true,
+      "uv_stderr": "",
+      "uv_lock_bytes": 19427,
+      "ir_lock_bin_bytes": 11643,
+      "ir_median_ms": 1.990061,
+      "ir_frozen_median_ms": 1.918502,
+      "uv_median_ms": 21.7961345,
+      "ir_rss_kib": 2276,
+      "uv_rss_kib": 31960
+    },
+    "500": {
+      "uv_accepted": true,
+      "uv_stderr": "",
+      "uv_lock_bytes": 97427,
+      "ir_lock_bin_bytes": 57643,
+      "ir_median_ms": 1.9709590000000001,
+      "ir_frozen_median_ms": 1.9260525,
+      "uv_median_ms": 28.083187000000002,
+      "ir_rss_kib": 2272,
+      "uv_rss_kib": 35724
+    }
+  },
+  "real_world_hermes": {
+    "ok": true,
+    "compile_ms": 15.348807,
+    "uv_lock_bytes": 1251371,
+    "ir_lock_bin_bytes": 35674,
+    "check": {
+      "ok": true,
+      "packages": 355,
+      "edges": 678,
+      "markers": 13,
+      "pyproject_match": true,
+      "elapsed_us": 272
+    },
+    "ir_check_median_ms": 1.8457910000000002,
+    "ir_frozen_median_ms": 1.8246319999999998
+  },
+  "ir_core": {
+    "iters": 200000,
+    "sink": 18100752,
+    "pep503_ns": 64.215075,
+    "pep503_allocs": 0,
+    "pep440_ns": 57.020935,
+    "pep440_allocs": 0,
+    "marker_ns": 0.226285,
+    "marker_allocs": 0,
+    "lock_verify_100p_ns": 431.29738,
+    "lock_verify_100p_allocs": 0,
+    "lock_bin_bytes": 11186,
+    "botocore_3000v_us": 35.115,
+    "chain_200p_us": 30.175,
+    "chain_500p_us": 116.649,
+    "diamond_50p_us": 10.072
+  },
+  "python_packaging": {
+    "pep503_ns": 381.15204,
+    "pep440_ns": 1986.83542,
+    "marker_ns": 3068.55226
+  }
+}

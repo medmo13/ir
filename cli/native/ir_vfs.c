@@ -1,0 +1,305 @@
+// Thin portable C11 leaf for host VFS probing, fast hardlink/reflink, and
+// lazy dlopen of audited OS SHA-256 (zero DT_NEEDED bloat on Linux).
+#define _GNU_SOURCE
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+
+int32_t ir_vfs_probe_fs(
+    const char *path,
+    uint64_t *out_magic,
+    uint64_t *out_dev,
+    uint64_t *out_bsize,
+    uint64_t *out_flags
+) {
+    char root[MAX_PATH] = {0};
+    char fsname[64] = {0};
+    DWORD serial = 0;
+    DWORD maxcomp = 0;
+    DWORD fsflags = 0;
+    if (!GetVolumePathNameA(path, root, sizeof(root))) return -1;
+    if (!GetVolumeInformationA(root, NULL, 0, &serial, &maxcomp, &fsflags, fsname, sizeof(fsname))) return -1;
+    uint64_t magic = 0;
+    if (strcmp(fsname, "ReFS") == 0 && (fsflags & 0x00200000u)) {
+        magic = 0x52654653ull;
+    } else if (strcmp(fsname, "NTFS") == 0) {
+        magic = 0x4E544653ull;
+    }
+    *out_magic = magic;
+    *out_dev = (uint64_t)serial;
+    *out_bsize = 4096ull;
+    *out_flags = (uint64_t)fsflags;
+    return 0;
+}
+
+int32_t ir_vfs_clone_or_link(const char *src, const char *dst, int32_t prefer_reflink) {
+    (void)prefer_reflink;
+    if (CreateHardLinkA(dst, src, NULL)) return 0;
+    DWORD err = GetLastError();
+    if (err == ERROR_TOO_MANY_LINKS) return -31;
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return -17;
+    if (err == ERROR_NOT_SAME_DEVICE) return -18;
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) return -13;
+    return -(int32_t)err;
+}
+
+int32_t ir_vfs_chmod(const char *path, uint32_t mode) {
+    (void)path;
+    (void)mode;
+    return 0;
+}
+
+int32_t ir_vfs_sha256_audited(const uint8_t *data, size_t len, uint8_t *out32, size_t out_len) {
+    if (out_len < 32) return -1;
+    BCRYPT_ALG_HANDLE alg = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) return -1;
+    NTSTATUS st = BCryptHash(alg, NULL, 0, (PUCHAR)data, (ULONG)len, out32, 32);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return (st == 0) ? 0 : -1;
+}
+
+#else
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/clonefile.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
+#include <dlfcn.h>
+#include <sys/vfs.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
+#endif
+
+int32_t ir_vfs_probe_fs(
+    const char *path,
+    uint64_t *out_magic,
+    uint64_t *out_dev,
+    uint64_t *out_bsize,
+    uint64_t *out_flags
+) {
+    struct statfs sfs;
+    struct stat st;
+    if (statfs(path, &sfs) != 0) return -errno;
+    if (stat(path, &st) != 0) return -errno;
+#ifdef __APPLE__
+    uint64_t magic = 0;
+    if (strcmp(sfs.f_fstypename, "apfs") == 0) magic = 0x41504653ull;
+    else if (strcmp(sfs.f_fstypename, "hfs") == 0) magic = 0x4846532Bull;
+    else if (strcmp(sfs.f_fstypename, "nfs") == 0) magic = 0x6969ull;
+    *out_magic = magic;
+    *out_bsize = (uint64_t)sfs.f_bsize;
+    *out_flags = (uint64_t)sfs.f_flags;
+#else
+    *out_magic = (uint64_t)(uint32_t)sfs.f_type;
+    *out_bsize = (uint64_t)sfs.f_bsize;
+    *out_flags = (uint64_t)sfs.f_flags;
+#endif
+    *out_dev = (uint64_t)st.st_dev;
+    return 0;
+}
+
+int32_t ir_vfs_clone_or_link(const char *src, const char *dst, int32_t prefer_reflink) {
+    if (prefer_reflink != 0) {
+#ifdef __APPLE__
+        if (clonefile(src, dst, 0) == 0) return 1;
+        if (errno == EEXIST) return -17;
+#else
+        int sfd = open(src, O_RDONLY | O_CLOEXEC);
+        if (sfd >= 0) {
+            int dfd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (dfd >= 0) {
+                int rc = ioctl(dfd, FICLONE, sfd);
+                close(dfd);
+                close(sfd);
+                if (rc == 0) return 1;
+                unlink(dst);
+            } else {
+                int e = errno;
+                close(sfd);
+                if (e == EEXIST) return -17;
+            }
+        }
+#endif
+    }
+    if (link(src, dst) == 0) return 0;
+    return -errno;
+}
+
+int32_t ir_vfs_chmod(const char *path, uint32_t mode) {
+    if (chmod(path, (mode_t)mode) == 0) return 0;
+    return -errno;
+}
+
+#ifdef __APPLE__
+int32_t ir_vfs_sha256_audited(const uint8_t *data, size_t len, uint8_t *out32, size_t out_len) {
+    if (out_len < 32) return -1;
+    CC_SHA256(data, (CC_LONG)len, out32);
+    return 0;
+}
+#else
+typedef unsigned char *(*sha256_fn_t)(const unsigned char *, size_t, unsigned char *);
+typedef int (*evp_digest_fn_t)(const void *, size_t, unsigned char *, unsigned int *, const void *, void *);
+typedef const void *(*evp_sha256_fn_t)(void);
+
+static pthread_once_t g_sha_once = PTHREAD_ONCE_INIT;
+static sha256_fn_t g_sha256 = NULL;
+static evp_digest_fn_t g_evp_digest = NULL;
+static evp_sha256_fn_t g_evp_sha256 = NULL;
+
+static void ir_load_libcrypto(void) {
+    const char *names[3] = { "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so" };
+    for (int i = 0; i < 3; i++) {
+        void *h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!h) continue;
+        void *s = dlsym(h, "SHA256");
+        if (s) {
+            g_sha256 = (sha256_fn_t)s;
+            return;
+        }
+        void *ed = dlsym(h, "EVP_Digest");
+        void *es = dlsym(h, "EVP_sha256");
+        if (ed && es) {
+            g_evp_digest = (evp_digest_fn_t)ed;
+            g_evp_sha256 = (evp_sha256_fn_t)es;
+            return;
+        }
+    }
+}
+
+int32_t ir_vfs_sha256_audited(const uint8_t *data, size_t len, uint8_t *out32, size_t out_len) {
+    if (out_len < 32) return -1;
+    pthread_once(&g_sha_once, ir_load_libcrypto);
+    if (g_sha256) {
+        g_sha256(data, len, out32);
+        return 0;
+    }
+    if (g_evp_digest && g_evp_sha256) {
+        unsigned int outlen = 32;
+        if (g_evp_digest(data, len, out32, &outlen, g_evp_sha256(), NULL) == 1 && outlen == 32) {
+            return 0;
+        }
+    }
+    return -1;
+}
+#endif
+#endif
+
+#ifndef _WIN32
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef __linux__
+#include <gnu/libc-version.h>
+#endif
+
+// Returns 1 if argv[0] basename equals "irx" so `irx <pkg>` routes to tool runner.
+int32_t ir_vfs_invoked_as_irx(void) {
+#ifdef __linux__
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return 0;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    const char *base = strrchr(buf, '/');
+    base = base ? (base + 1) : buf;
+    return strcmp(base, "irx") == 0 ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+// Probes host glibc version and x86-64 ISA level (1=base, 2=v2, 3=v3/AVX2, 4=v4/AVX-512).
+int32_t ir_vfs_host_abi_info(uint32_t *out_glibc_maj, uint32_t *out_glibc_min, uint32_t *out_x86_level) {
+    uint32_t maj = 0, min = 0, lvl = 1;
+#ifdef __linux__
+    const char *gv = gnu_get_libc_version();
+    if (gv) {
+        if (sscanf(gv, "%u.%u", &maj, &min) < 1) {
+            maj = 0; min = 0;
+        }
+    }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    lvl = 2;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2")) {
+        lvl = 3;
+    }
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+        lvl = 4;
+    }
+#endif
+#endif
+    *out_glibc_maj = maj;
+    *out_glibc_min = min;
+    *out_x86_level = lvl;
+    return 0;
+}
+
+typedef size_t (*zstd_compress_t)(void *, size_t, const void *, size_t, int);
+typedef size_t (*zstd_bound_t)(size_t);
+typedef unsigned (*zstd_is_err_t)(size_t);
+static pthread_once_t g_zstd_once = PTHREAD_ONCE_INIT;
+static zstd_compress_t g_zstd_compress = NULL;
+static zstd_bound_t g_zstd_bound = NULL;
+static zstd_is_err_t g_zstd_is_err = NULL;
+
+static void ir_load_zstd(void) {
+    const char *names[2] = { "libzstd.so.1", "libzstd.so" };
+    for (int i = 0; i < 2; i++) {
+        void *h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!h) continue;
+        zstd_compress_t c = (zstd_compress_t)dlsym(h, "ZSTD_compress");
+        zstd_bound_t b = (zstd_bound_t)dlsym(h, "ZSTD_compressBound");
+        zstd_is_err_t e = (zstd_is_err_t)dlsym(h, "ZSTD_isError");
+        if (c && b && e) {
+            g_zstd_compress = c;
+            g_zstd_bound = b;
+            g_zstd_is_err = e;
+            return;
+        }
+    }
+}
+
+// Fast lazy dlopen libzstd level-1 compression for deterministic OCI layers (zero DT_NEEDED).
+int32_t ir_vfs_zstd_compress_fast(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    int32_t level,
+    size_t *out_written
+) {
+    pthread_once(&g_zstd_once, ir_load_zstd);
+    if (!g_zstd_compress || !g_zstd_is_err) return -1;
+    size_t n = g_zstd_compress(dst, dst_cap, src, src_len, level > 0 ? level : 1);
+    if (g_zstd_is_err(n)) return -2;
+    *out_written = n;
+    return 0;
+}
+#else
+int32_t ir_vfs_invoked_as_irx(void) { return 0; }
+int32_t ir_vfs_host_abi_info(uint32_t *out_glibc_maj, uint32_t *out_glibc_min, uint32_t *out_x86_level) {
+    *out_glibc_maj = 0; *out_glibc_min = 0; *out_x86_level = 2; return 0;
+}
+int32_t ir_vfs_zstd_compress_fast(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, int32_t level, size_t *out_written) {
+    (void)src; (void)src_len; (void)dst; (void)dst_cap; (void)level; (void)out_written; return -1;
+}
+#endif
+

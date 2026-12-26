@@ -1,0 +1,697 @@
+/// Infrarouge (`ir`) CLI — native Python package & environment manager (`libc.so.6`-only on Linux).
+namespace ir
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ir: stdout write failed")
+        }
+    }
+}
+
+priv fn err_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn flag_val(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return .Some(args[i + 1].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_str("ir 0.0.15 (Infrarouge — Blood 0.0.22)\n")
+    out_str("Usage:\n")
+    out_str("  ir --version | -V\n")
+    out_str("  ir --help | -h\n")
+    out_str("  ir init [DIR] [--name NAME] [--python VER]\n")
+    out_str("  ir add <REQ...> [--project DIR] [--find-links DIR] [--cache-dir DIR]\n")
+    out_str("  ir remove <PKG...> [--project DIR]\n")
+    out_str("  ir sync [--project DIR] [--venv DIR] [--find-links DIR] [--compile-bytecode] [--mode MODE] [--json]\n")
+    out_str("  ir run [--project DIR] [--venv DIR] [--lazy] [--sandbox] [--allow-write DIR] [--out OUT.ipynb] <TARGET> [ARGS...]\n")
+    out_str("  ir pip <install|list|freeze> [OPTIONS...]\n")
+    out_str("  ir generations [--venv DIR] [--json]\n")
+    out_str("  ir undo [--to GEN] [--venv DIR] [--cache-dir DIR] [--json]\n")
+    out_str("  ir doctor [--venv DIR] [--deep] [--json]\n")
+    out_str("  ir audit [--venv DIR] [--osv-db FILE] [--json]\n")
+    out_str("  ir bundle --target aws-lambda [--venv DIR] [--budget-mb N] [-o FILE] [--json]\n")
+    out_str("  ir oci build --venv DIR --tag NAME [-o DIR] [--entrypoint CMD] [--json]\n")
+    out_str("  ir mcp serve\n")
+    out_str("  ir cache <dir|clean> [--cache-dir DIR]\n")
+    out_str("  ir lock --compile-sidecar [--project DIR]\n")
+    out_str("  ir lock --check [--frozen] [--project DIR] [--json]\n")
+    out_str("  ir fetch <PKG> [--index-url URL] [--cache-dir DIR] [--offline] [--download-wheel] [--json]\n")
+    out_str("  ir venv [DIR] [--python PATH] [--cache-dir DIR] [--json]\n")
+    out_str("  ir install-wheels --venv DIR [--cache-dir DIR] [--mode auto|hardlink|irpack|irpack-merged] [--compile-bytecode] [--checked-pyc] [--no-record-verify] [--python PATH] [--json] <WHEEL.whl...>\n")
+    out_str("  ir fs-caps [PATH] [--json]\n")
+    out_str("  ir pep440 <VERSION> [SPECIFIER]\n")
+    out_str("  ir bench-core [--iters N] [--json]\n")
+}
+
+priv fn cmd_lock_compile(project: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let py_path = std.path.join(project, "pyproject.toml")
+    let uv_path = std.path.join(project, "uv.lock")
+    let ir_dir = std.path.join(project, ".ir")
+    let bin_path = std.path.join(ir_dir, "lock.bin")
+
+    let py_bytes = std.sys.Fs.read(py_path) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: cannot read pyproject.toml (${kind})")
+            return 1u8
+        }
+    }
+    let uv_bytes = std.sys.Fs.read(uv_path) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: cannot read uv.lock (${kind})")
+            return 1u8
+        }
+    }
+    let graph = ir.core.parse_uv_lock_bytes(uv_bytes.view_of()) catch {
+        e => {
+            err_str("ir lock: failed to parse uv.lock (${e})")
+            return 1u8
+        }
+    }
+    let py_hash = std.hash.blake3(py_bytes.view_of())
+    let bin = ir.core.encode_lock_bin(graph, py_hash, 0u64)
+    std.sys.Fs.make_dir_all(ir_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: cannot create .ir dir (${kind})")
+            return 1u8
+        }
+    }
+    std.sys.Fs.write_atomic(bin_path, bin.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: cannot write .ir/lock.bin (${kind})")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn cmd_lock_check(project: str, frozen: bool, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let py_path = std.path.join(project, "pyproject.toml")
+    let ir_dir = std.path.join(project, ".ir")
+    let bin_path = std.path.join(ir_dir, "lock.bin")
+
+    let py_bytes = std.sys.Fs.read(py_path) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: cannot read pyproject.toml (${kind})")
+            return 1u8
+        }
+    }
+    let py_hash = std.hash.blake3(py_bytes.view_of())
+
+    let exists = std.sys.Fs.exists(bin_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        let rc = cmd_lock_compile(project)
+        if rc != 0u8 {
+            return rc
+        }
+    }
+
+    let os_p = std.path.OsPath.from_str(bin_path)
+    let map = std.sys.Fs.mmap_ro_os(os_p) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir lock: failed to mmap .ir/lock.bin (${kind})")
+            return 1u8
+        }
+    }
+    let sum_res = try ir.core.verify_lock_bin_bytes(map.view_of(), py_hash, !frozen)
+    map.close() catch {
+        std.os.Errno { code } => {
+            err_str("ir lock: unmap warning (errno=${code})")
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed_us = (t1 - t0) / 1000u64
+
+    match sum_res {
+        .Ok(s) => {
+            if !s.pyproject_match {
+                let rc = cmd_lock_compile(project)
+                if rc != 0u8 {
+                    err_str("ir lock: pyproject.toml changed and uv.lock rebuild failed")
+                    return 1u8
+                }
+            }
+            if json_mode {
+                let pm = if s.pyproject_match { "true" } else { "false" }
+                out_str("{\"ok\":true,\"packages\":${s.pkg_count},\"edges\":${s.edge_count},\"markers\":${s.marker_count},\"pyproject_match\":${pm},\"elapsed_us\":${elapsed_us}}\n")
+            } else {
+                out_str("Verified ${s.pkg_count} packages (${s.edge_count} edges) in ${elapsed_us} us\n")
+            }
+            0u8
+        }
+        .Err(e) => {
+            if json_mode {
+                out_str("{\"ok\":false,\"error\":\"${e}\"}\n")
+            } else {
+                err_str("ir lock: invalid .ir/lock.bin: ${e}")
+            }
+            1u8
+        }
+    }
+}
+
+priv fn cmd_bench_core(iters: u64, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    // 1. PEP 503 zero-alloc normalize_into
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let sink: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        buf.clear()
+        let n = (try ir.core.normalize_into("PyTorch___CUDA..12", mut buf)).unwrap_or(0u64)
+        sink += n
+        i += 1u64
+    }
+    let t1 = std.perf.now_ns()
+    let a1 = std.perf.heap_allocs()
+    let pep503_ns = (t1 - t0).to_f64() / iters.to_f64()
+    let pep503_allocs = a1 - a0
+
+    // 2. PEP 440 zero-alloc 64-bit fast parser + comparison
+    let a2 = std.perf.heap_allocs()
+    let t2 = std.perf.now_ns()
+    i = 0u64
+    while i < iters {
+        let p1 = ir.core.parse_packed_fast("2.14.3rc1.post2")
+        let p2 = ir.core.parse_packed_fast("2.14.3")
+        if p1 is .Some(v1) && p2 is .Some(v2) {
+            if v1 < v2 { sink += 1u64 }
+        }
+        i += 1u64
+    }
+    let t3 = std.perf.now_ns()
+    let a3 = std.perf.heap_allocs()
+    let pep440_ns = (t3 - t2).to_f64() / iters.to_f64()
+    let pep440_allocs = a3 - a2
+
+    // 3. MarkerExpr 56 B disjointness + target match
+    let arena = ir.core.new_marker_arena()
+    let m_lin = ir.core.parse_marker(mut arena, "sys_platform == 'linux' and python_version >= '3.12'")
+    let m_cu = ir.core.parse_marker(mut arena, "accel == 'cu124'")
+    let m_both = ir.core.marker_and_fast(m_lin, m_cu)
+    let tgt = ir.core.MarkerTarget {
+        plat: ir.core.PLAT_LINUX_GLIBC_X64
+        py_minor: ir.core.PY_314
+        impl_bit: ir.core.IMPL_CPYTHON
+        accel_bit: ir.core.ACCEL_CU124
+        extra_id: 0u32
+    }
+    let a4 = std.perf.heap_allocs()
+    let t4 = std.perf.now_ns()
+    i = 0u64
+    while i < iters {
+        if ir.core.marker_matches_target(m_both, tgt) { sink += 1u64 }
+        i += 1u64
+    }
+    let t5 = std.perf.now_ns()
+    let a5 = std.perf.heap_allocs()
+    let marker_ns = (t5 - t4).to_f64() / iters.to_f64()
+    let marker_allocs = a5 - a4
+
+    // 4. .ir/lock.bin O(R + E) zero-alloc witness verify (100 pkgs, 300 edges)
+    let pkgs: Vec<ir.core.LockPackage> = []
+    for pi in 0..100u64 {
+        let deps: Vec<ir.core.LockDep> = []
+        if pi + 1u64 < 100u64 {
+            deps.push(ir.core.LockDep { name: "p${pi + 1u64}", norm_name: "p${pi + 1u64}", extra: "", marker: "" })
+        }
+        if pi + 2u64 < 100u64 {
+            deps.push(ir.core.LockDep { name: "p${pi + 2u64}", norm_name: "p${pi + 2u64}", extra: "", marker: "" })
+        }
+        if pi + 3u64 < 100u64 {
+            deps.push(ir.core.LockDep { name: "p${pi + 3u64}", norm_name: "p${pi + 3u64}", extra: "", marker: "" })
+        }
+        pkgs.push(ir.core.LockPackage {
+            name: "p${pi}"
+            norm_name: "p${pi}"
+            version_raw: "1.2.3"
+            version_packed: ir.core.parse_packed_fast("1.2.3").unwrap_or(0u64)
+            source_registry: "https://pypi.org/simple"
+            sdist_hash: ""
+            deps
+        })
+    }
+    let lg = ir.core.LockGraph { version: 1u32, requires_python: ">=3.11", packages: pkgs }
+    let pyh = std.hash.blake3("[project]\nname = \"bench100\"\n")
+    let lbin = ir.core.encode_lock_bin(lg, pyh, 0u64)
+    let lview = lbin.view_of()
+    let lit = if iters > 50_000u64 { 50_000u64 } else { iters }
+    let a6 = std.perf.heap_allocs()
+    let t6 = std.perf.now_ns()
+    i = 0u64
+    while i < lit {
+        if (try ir.core.verify_lock_bin_bytes(lview, pyh, false)) is .Ok(s) {
+            sink += s.edge_count.to_u64()
+        }
+        i += 1u64
+    }
+    let t7 = std.perf.now_ns()
+    let a7 = std.perf.heap_allocs()
+    let lock_verify_ns = (t7 - t6).to_f64() / lit.to_f64()
+    let lock_verify_allocs = a7 - a6
+
+    // 5. Bitset-CDCL botocore-scale T2 (N=3,000 releases) + 200-pkg chain solve
+    let b_vers: Vec<ir.core.Pep440Version> = Vec.with_capacity(3000)
+    let b_ts: Vec<u32> = Vec.with_capacity(3000)
+    for bi in 0..3000u64 {
+        let maj = 1u64 + (bi / 1000u64)
+        let min = (bi / 50u64) % 20u64
+        let pat = bi % 50u64
+        let v = (try ir.core.parse_version("${maj}.${min}.${pat}")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "1.0.0"
+        })
+        b_vers.push(v)
+        b_ts.push((1_000_000u64 + bi).to_u32())
+    }
+    let jm_v = (try ir.core.parse_version("1.0.1")).unwrap_or(ir.core.Pep440Version {
+        packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+        pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+        has_dev: false, dev_n: 0u64, local: [], raw: "1.0.1"
+    })
+    let tb0 = std.perf.now_ns()
+    let cat0 = ir.core.new_pkg_catalog("botocore", b_vers, b_ts)
+    let cat1 = ir.core.new_pkg_catalog("jmespath", [jm_v], [100u32])
+    let solver_b = ir.core.new_solver([cat0, cat1], ir.core.marker_true(), ir.core.default_solve_options())
+    let all_b: Vec<u64> = Vec.filled(47u64, std.u64.MAX)
+    all_b[0] = all_b[0] & ~1u64
+    ir.core.add_root_req(mut solver_b, 0u32, all_b.view_of(), ir.core.marker_true(), "botocore>=1.0")
+    ir.core.add_dep_clause(mut solver_b, 0u32, all_b.view_of(), 1u32, [1u64 << 1u64], ir.core.marker_true(), "botocore -> jmespath==1.0.1")
+    let res_b = ir.core.solve(mut solver_b, 5000u64)
+    let tb1 = std.perf.now_ns()
+    let botocore_us = (tb1 - tb0).to_f64() / 1000.0
+    if res_b is .Sat(m) { sink += m.len() }
+
+    // 6. 200-package dependency chain solve (Bitset-CDCL)
+    let c_pkgs: Vec<ir.core.PkgCatalog> = Vec.with_capacity(200)
+    for ci in 0..200u64 {
+        let v1 = (try ir.core.parse_version("1.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "1.0.0"
+        })
+        let v2 = (try ir.core.parse_version("2.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [2u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "2.0.0"
+        })
+        c_pkgs.push(ir.core.new_pkg_catalog("pkg-${ci}", [v1, v2], [1u32, 2u32]))
+    }
+    let tc0 = std.perf.now_ns()
+    let sc = ir.core.new_solver(c_pkgs, ir.core.marker_true(), ir.core.default_solve_options())
+    ir.core.add_root_req(mut sc, 0u32, [1u64 << 2u64], ir.core.marker_true(), "pkg-0==2.0.0")
+    for ci in 0..199u64 {
+        ir.core.add_dep_clause(mut sc, ci.to_u32(), [1u64 << 2u64], (ci + 1u64).to_u32(), [1u64 << 2u64], ir.core.marker_true(), "chain")
+    }
+    let res_c = ir.core.solve(mut sc, 5000u64)
+    let tc1 = std.perf.now_ns()
+    let chain200_us = (tc1 - tc0).to_f64() / 1000.0
+    if res_c is .Sat(m) { sink += m.len() }
+
+    // 7. 500-package dependency chain solve
+    let d_pkgs: Vec<ir.core.PkgCatalog> = Vec.with_capacity(500)
+    for di in 0..500u64 {
+        let v1 = (try ir.core.parse_version("1.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "1.0.0"
+        })
+        let v2 = (try ir.core.parse_version("2.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [2u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "2.0.0"
+        })
+        d_pkgs.push(ir.core.new_pkg_catalog("pkg-${di}", [v1, v2], [1u32, 2u32]))
+    }
+    let td0 = std.perf.now_ns()
+    let sd = ir.core.new_solver(d_pkgs, ir.core.marker_true(), ir.core.default_solve_options())
+    ir.core.add_root_req(mut sd, 0u32, [1u64 << 2u64], ir.core.marker_true(), "pkg-0==2.0.0")
+    for di in 0..499u64 {
+        ir.core.add_dep_clause(mut sd, di.to_u32(), [1u64 << 2u64], (di + 1u64).to_u32(), [1u64 << 2u64], ir.core.marker_true(), "chain")
+    }
+    let res_d = ir.core.solve(mut sd, 5000u64)
+    let td1 = std.perf.now_ns()
+    let chain500_us = (td1 - td0).to_f64() / 1000.0
+    if res_d is .Sat(m) { sink += m.len() }
+
+    // 8. 50-package diamond solve (backtracking)
+    let e_pkgs: Vec<ir.core.PkgCatalog> = Vec.with_capacity(50)
+    for ei in 0..50u64 {
+        let v1 = (try ir.core.parse_version("1.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [1u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "1.0.0"
+        })
+        let v2 = (try ir.core.parse_version("2.0.0")).unwrap_or(ir.core.Pep440Version {
+            packed: 0u64, is_spilled: false, epoch: 0u64, release: [2u64],
+            pre_tag: ir.core.PRE_FINAL, pre_n: 0u64, has_post: false, post_n: 0u64,
+            has_dev: false, dev_n: 0u64, local: [], raw: "2.0.0"
+        })
+        e_pkgs.push(ir.core.new_pkg_catalog("d-${ei}", [v1, v2], [1u32, 2u32]))
+    }
+    let te0 = std.perf.now_ns()
+    let se = ir.core.new_solver(e_pkgs, ir.core.marker_true(), ir.core.default_solve_options())
+    ir.core.add_root_req(mut se, 0u32, [(1u64 << 1u64) | (1u64 << 2u64)], ir.core.marker_true(), "root")
+    for ei in 0..48u64 {
+        ir.core.add_dep_clause(mut se, ei.to_u32(), [1u64 << 2u64], (ei + 1u64).to_u32(), [1u64 << 2u64], ir.core.marker_true(), "d-hi")
+        ir.core.add_dep_clause(mut se, ei.to_u32(), [1u64 << 1u64], (ei + 1u64).to_u32(), [1u64 << 1u64], ir.core.marker_true(), "d-lo")
+    }
+    ir.core.add_dep_clause(mut se, 48u32, [(1u64 << 1u64) | (1u64 << 2u64)], 49u32, [1u64 << 1u64], ir.core.marker_true(), "force-lo")
+    let res_e = ir.core.solve(mut se, 5000u64)
+    let te1 = std.perf.now_ns()
+    let diamond50_us = (te1 - te0).to_f64() / 1000.0
+    if res_e is .Sat(m) { sink += m.len() }
+
+    if json_mode {
+        out_str("{\"iters\":${iters},\"sink\":${sink},\"pep503_ns\":${pep503_ns},\"pep503_allocs\":${pep503_allocs},\"pep440_ns\":${pep440_ns},\"pep440_allocs\":${pep440_allocs},\"marker_ns\":${marker_ns},\"marker_allocs\":${marker_allocs},\"lock_verify_100p_ns\":${lock_verify_ns},\"lock_verify_100p_allocs\":${lock_verify_allocs},\"lock_bin_bytes\":${lbin.len()},\"botocore_3000v_us\":${botocore_us},\"chain_200p_us\":${chain200_us},\"chain_500p_us\":${chain500_us},\"diamond_50p_us\":${diamond50_us}}\n")
+    } else {
+        out_str("pep503 normalize_into:  ${pep503_ns} ns/op (allocs=${pep503_allocs})\n")
+        out_str("pep440 pack+cmp u64:    ${pep440_ns} ns/op (allocs=${pep440_allocs})\n")
+        out_str("marker 56B match:       ${marker_ns} ns/op (allocs=${marker_allocs})\n")
+        out_str("lock.bin O(E) 100p:     ${lock_verify_ns} ns/op (allocs=${lock_verify_allocs}, ${lbin.len()} B)\n")
+        out_str("botocore 3000v solve:   ${botocore_us} us\n")
+        out_str("diamond 50p solve:      ${diamond50_us} us\n")
+        out_str("chain 200p solve:       ${chain200_us} us\n")
+        out_str("chain 500p solve:       ${chain500_us} us\n")
+    }
+    0u8
+}
+
+priv fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys, IrSandboxSys } {
+    if args.len() == 0 {
+        print_usage()
+        return 0u8
+    }
+    let cmd = args[0]
+    let json_mode = has_flag(args, "--json")
+
+    if cmd == "--version" || cmd == "-V" {
+        out_str("ir 0.0.15 (Infrarouge — Blood 0.0.22)\n")
+        return 0u8
+    }
+    if cmd == "doctor" { return cmd_doctor(args) }
+    if cmd == "audit" { return cmd_audit(args) }
+    if cmd == "bundle" { return cmd_bundle(args) }
+    if cmd == "oci" { return cmd_oci(args) }
+    if cmd == "mcp" { return cmd_mcp(args) }
+    if cmd == "init" { return cmd_init(args) }
+    if cmd == "add" { return cmd_add(args) }
+    if cmd == "remove" { return cmd_remove(args) }
+    if cmd == "sync" { return cmd_sync(args) }
+    if cmd == "pip" { return cmd_pip(args) }
+    if cmd == "run" { return cmd_run(args) }
+    if cmd == "cache" { return cmd_cache(args) }
+    if cmd == "generations" {
+        let vdir = flag_val(args, "--venv") ?? ".venv"
+        let gens = list_generations(vdir)
+        let cur = current_generation_num(vdir)
+        if json_mode {
+            out_str("{\"current\":${cur},\"generations\":[")
+            let gi: u64 = 0u64
+            while gi < gens.len() {
+                let g = gens[gi]
+                if gi > 0u64 { out_str(",") }
+                out_str("{\"num\":${g.num},\"label\":\"${g.label}\",\"mode\":\"${g.mode}\",\"wheels\":${g.wheel_hexes.len()},\"files\":${g.files.len()}}")
+                gi += 1u64
+            }
+            out_str("]}\n")
+        } else {
+            for g in gens {
+                let mark = if g.num == cur { "*" } else { " " }
+                out_str("${mark} gen-${g.num}\t${g.mode}\t${g.wheel_hexes.len()} wheels\t${g.label}\n")
+            }
+        }
+        return 0u8
+    }
+    if cmd == "undo" {
+        let t0 = std.perf.now_ns()
+        let vdir = flag_val(args, "--venv") ?? ".venv"
+        let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+        let opt_py = flag_val(args, "--python")
+        let opt_to: Option<u64> = if flag_val(args, "--to") is .Some(ts) {
+            let n_o: Option<u64> = try std.num.parse_u64(ts)
+            if n_o is .Some(n) {
+                .Some(n)
+            } else {
+                err_str("ir undo: invalid --to generation")
+                return 2u8
+            }
+        } else {
+            .None
+        }
+        let (from_n, to_n) = undo_to_generation(vdir, cache_dir, opt_to, opt_py) catch {
+            e => { err_str("ir undo failed: ${e}"); return 1u8 }
+        }
+        let us = (std.perf.now_ns() - t0) / 1000u64
+        if json_mode {
+            out_str("{\"ok\":true,\"from\":${from_n},\"to\":${to_n},\"elapsed_us\":${us}}\n")
+        } else {
+            out_str("Rolled back gen-${from_n} -> gen-${to_n} in ${us} us\n")
+        }
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "fetch" {
+        if args.len() < 2 {
+            err_str("usage: ir fetch <PKG> [--index-url URL] [--cache-dir DIR] [--offline] [--download-wheel] [--json]")
+            return 2u8
+        }
+        let pkg = args[1]
+        let index_url = flag_val(args, "--index-url") ?? "https://pypi.org/simple"
+        let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+        let offline = has_flag(args, "--offline")
+        let dl_whl = has_flag(args, "--download-wheel")
+        let files = fetch_simple_index(index_url, pkg, cache_dir, offline) catch {
+            e => {
+                err_str("ir fetch failed: ${e}")
+                return 1u8
+            }
+        }
+        let picked_path = ""
+        let picked_name = ""
+        if dl_whl {
+            let best_score: i64 = -1i64
+            let best_idx: u64 = 0u64
+            let fi: u64 = 0u64
+            while fi < files.len() {
+                if !files[fi].yanked {
+                    let sc = ir.core.score_wheel_filename(files[fi].filename, 3u64, 14u64, "linux", "x86_64")
+                    if sc > best_score {
+                        best_score = sc
+                        best_idx = fi
+                    }
+                }
+                fi += 1u64
+            }
+            if best_score < 0i64 {
+                err_str("ir fetch: no compatible wheel found for ${pkg}")
+                return 1u8
+            }
+            let w = files[best_idx]
+            picked_name = w.filename.clone()
+            picked_path = fetch_wheel_verified(w.url, w.filename, w.sha256_hex, cache_dir) catch {
+                e => {
+                    err_str("ir fetch wheel failed: ${e}")
+                    return 1u8
+                }
+            }
+        }
+        if json_mode {
+            out_str("{\"ok\":true,\"pkg\":\"${pkg}\",\"wheels\":${files.len()},\"downloaded\":\"${picked_name}\",\"path\":\"${picked_path}\"}\n")
+        } else {
+            out_str("Fetched ${files.len()} wheel entries for ${pkg}\n")
+            if !picked_path.is_empty() {
+                out_str("Verified wheel: ${picked_path}\n")
+            }
+        }
+        return 0u8
+    }
+    if cmd == "fs-caps" {
+        let p = if args.len() >= 2 && !args[1].starts_with("-") { args[1] } else { "." }
+        let caps = probe_fs_caps(p)
+        let fname = fs_magic_name(caps.magic)
+        let nl = if net_is_loaded() { "true" } else { "false" }
+        if json_mode {
+            out_str("{\"path\":\"${p}\",\"fs\":\"${fname}\",\"magic\":${caps.magic},\"dev\":${caps.dev},\"bsize\":${caps.bsize},\"mode\":\"${caps.mode}\",\"max_links_cap\":${caps.max_links_cap},\"net_loaded\":${nl}}\n")
+        } else {
+            out_str("${p}: fs=${fname} mode=${caps.mode} bsize=${caps.bsize} max_links=${caps.max_links_cap} net_loaded=${nl}\n")
+        }
+        return 0u8
+    }
+    if cmd == "venv" {
+        let t0 = std.perf.now_ns()
+        let vdir = ".venv"
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--python" || a == "--cache-dir" {
+                i += 2u64
+                continue
+            }
+            if a.starts_with("-") {
+                i += 1u64
+                continue
+            }
+            vdir = a
+            break
+        }
+        let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+        let opt_py = flag_val(args, "--python")
+        let info = create_venv_fast(vdir, opt_py, cache_dir) catch {
+            e => {
+                err_str("ir venv failed: ${e}")
+                return 1u8
+            }
+        }
+        let elapsed_us = (std.perf.now_ns() - t0) / 1000u64
+        if json_mode {
+            out_str("{\"ok\":true,\"venv\":\"${vdir}\",\"python\":\"${info.major}.${info.minor}.${info.patch}\",\"cache_tag\":\"${info.cache_tag}\",\"magic\":${info.magic_u32},\"elapsed_us\":${elapsed_us}}\n")
+        } else {
+            out_str("Created ${vdir} (Python ${info.major}.${info.minor}.${info.patch}) in ${elapsed_us} us\n")
+        }
+        return 0u8
+    }
+    if cmd == "install-wheels" {
+        let venv_dir = flag_val(args, "--venv") ?? ".venv"
+        let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+        let mode = flag_val(args, "--mode") ?? "auto"
+        let opt_py = flag_val(args, "--python")
+        let compile_bc = has_flag(args, "--compile-bytecode")
+        let checked_pyc = has_flag(args, "--checked-pyc")
+        let verify_rec = !has_flag(args, "--no-record-verify")
+        let wheels: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--venv" || a == "--cache-dir" || a == "--mode" || a == "--python" {
+                i += 2u64
+                continue
+            }
+            if a.starts_with("-") {
+                i += 1u64
+                continue
+            }
+            wheels.push(a.clone())
+            i += 1u64
+        }
+        if wheels.len() == 0u64 {
+            err_str("ir install-wheels: no wheel files supplied")
+            return 2u8
+        }
+        let opts = InstallOptions {
+            venv_dir
+            cache_dir
+            mode
+            compile_bytecode: compile_bc
+            checked_pyc
+            verify_record: verify_rec
+            opt_python: opt_py
+            wheel_paths: wheels
+        }
+        let st = install_wheels_cmd(opts) catch {
+            e => {
+                err_str("ir install-wheels failed: ${e}")
+                return 1u8
+            }
+        }
+        if json_mode {
+            let ih = if st.irpack_cache_hit { "true" } else { "false" }
+            out_str("{\"ok\":true,\"mode\":\"${st.effective_mode}\",\"wheels\":${st.wheels},\"manifest_hits\":${st.wheel_manifest_hits},\"files\":${st.files_total},\"new_blobs\":${st.blobs_stored_new},\"py_files\":${st.py_files},\"disk_linked\":${st.disk_files_linked},\"pyc_hits\":${st.pyc_hits},\"pyc_compiled\":${st.pyc_compiled},\"pyc_spawns\":${st.pyc_python_spawns},\"irpack_cache_hit\":${ih},\"irpack_bytes\":${st.irpack_bytes},\"scripts\":${st.scripts_written},\"elapsed_us\":${st.elapsed_us}}\n")
+        } else {
+            out_str("Installed ${st.wheels} wheels (${st.files_total} files, ${st.py_files} .py) in ${st.elapsed_us} us [${st.effective_mode}, pyc_spawns=${st.pyc_python_spawns}]\n")
+        }
+        return 0u8
+    }
+    if cmd == "lock" {
+        let project = flag_val(args, "--project") ?? "."
+        if has_flag(args, "--compile-sidecar") {
+            return cmd_lock_compile(project)
+        }
+        if has_flag(args, "--check") {
+            let frozen = has_flag(args, "--frozen")
+            return cmd_lock_check(project, frozen, json_mode)
+        }
+        print_usage()
+        return 2u8
+    }
+    if cmd == "pep440" {
+        if args.len() < 2 {
+            err_str("usage: ir pep440 <VERSION> [SPECIFIER]")
+            return 2u8
+        }
+        let v = ir.core.parse_version(args[1]) catch {
+            ir.core.Pep440Error { msg, .. } => {
+                err_str("invalid PEP 440 version: ${msg}")
+                return 1u8
+            }
+        }
+        if args.len() >= 3 {
+            let sp = ir.core.parse_specifiers(args[2]) catch {
+                ir.core.Pep440Error { msg, .. } => {
+                    err_str("invalid PEP 440 specifier: ${msg}")
+                    return 1u8
+                }
+            }
+            let ok = ir.core.spec_set_matches(sp, v, false)
+            if ok {
+                out_str("match\n")
+                return 0u8
+            }
+            out_str("no-match\n")
+            return 1u8
+        }
+        let sp_s = if v.is_spilled { "spilled" } else { "packed" }
+        out_str("${v.raw} (${sp_s}, key=${v.packed})\n")
+        return 0u8
+    }
+    if cmd == "bench-core" {
+        let iters = std.num.parse_u64(flag_val(args, "--iters") ?? "100000") catch {
+            std.Malformed { .. } => {
+                err_str("ir bench-core: malformed --iters integer")
+                return 2u8
+            }
+            std.Overflow { .. } => {
+                err_str("ir bench-core: --iters integer overflow")
+                return 2u8
+            }
+        }
+        return cmd_bench_core(iters, json_mode)
+    }
+    print_usage()
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, IrVfsSys, IrNetSys, IrSandboxSys } {
+        let args = std.os.args()
+        if vfs_invoked_as_irx() && args.len() > 0u64 && !args[0].starts_with("-") {
+            let run_args: Vec<str> = ["run"]
+            for a in args { run_args.push(a.clone()) }
+            run_cmd(run_args)
+        } else {
+            run_cmd(args)
+        }
+    }
+}

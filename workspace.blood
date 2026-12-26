@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "core"
+        "cli"
+        "vendor/pkg/toml"
+        "vendor/pkg/bitmap"
+        "vendor/pkg/graph"
+        "vendor/pkg/zip"
+        "vendor/pkg/binfmt"
+        "vendor/pkg/fuzzy"
+        "vendor/pkg/tar"
+        "vendor/pkg/jsonrpc"
+        "vendor/pkg/mcp"
+        "vendor/pkg/mcp/stdio"
+    ]
+}

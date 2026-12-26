@@ -1,0 +1,6 @@
+Package {
+    name: "mcp"
+    src: "."
+    caps: []
+    deps: [Dep { name: "jsonrpc", caps: [] }]
+}

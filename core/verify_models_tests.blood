@@ -1,0 +1,93 @@
+/// Exhaustive BFS state-space model check for `ir`'s durable CAS + generation commit.
+/// Proves that `gen_durable == 2` NEVER occurs without `blob_durable && dir_durable`
+/// across every interleaving and power-loss crash cut, AND proves via fail-first mutation
+/// that omitting `SyncVenvDir` violates the invariant.
+namespace ir.core
+
+@derive(Eq, Hash, Copy)
+priv struct CasGenState {
+    blob_live: bool
+    blob_durable: bool
+    link_live: bool
+    dir_durable: bool
+    gen_live: u8
+    gen_durable: u8
+}
+
+priv fn pack_cas_state(s: CasGenState) -> u64 {
+    let v: u64 = 0u64
+    if s.blob_live { v = v | 1u64 }
+    if s.blob_durable { v = v | 2u64 }
+    if s.link_live { v = v | 4u64 }
+    if s.dir_durable { v = v | 8u64 }
+    v = v | (s.gen_live.to_u64() << 4u64)
+    v = v | (s.gen_durable.to_u64() << 8u64)
+    v
+}
+
+priv fn explore_cas_model(skip_dir_sync: bool) -> (bool, u64) {
+    let init = CasGenState {
+        blob_live: false, blob_durable: false, link_live: false,
+        dir_durable: false, gen_live: 1u8, gen_durable: 1u8,
+    }
+    let seen: Set<u64> = Set.new()
+    let q: Vec<CasGenState> = [init]
+    let _ = seen.insert(pack_cas_state(init))
+    let head: u64 = 0u64
+    while head < q.len() {
+        let s = q[head]
+        head += 1u64
+        // Safety invariant: published gen 2 implies durable blob AND durable dir entry.
+        if s.gen_durable == 2u8 && !(s.blob_durable && s.dir_durable) {
+            return (false, seen.len())
+        }
+        let nexts: Vec<CasGenState> = []
+        if !s.blob_live {
+            nexts.push(CasGenState { blob_live: true, ..s })
+        }
+        if s.blob_live && !s.blob_durable {
+            nexts.push(CasGenState { blob_durable: true, ..s })
+        }
+        if s.blob_durable && !s.link_live {
+            nexts.push(CasGenState { link_live: true, ..s })
+        }
+        if s.link_live && !s.dir_durable {
+            nexts.push(CasGenState { dir_durable: true, ..s })
+        }
+        let can_pub = if skip_dir_sync {
+            s.link_live && s.gen_live == 1u8
+        } else {
+            s.dir_durable && s.gen_live == 1u8
+        }
+        if can_pub {
+            nexts.push(CasGenState { gen_live: 2u8, gen_durable: 2u8, ..s })
+        }
+        nexts.push(CasGenState {
+            blob_live: s.blob_durable
+            blob_durable: s.blob_durable
+            link_live: s.dir_durable
+            dir_durable: s.dir_durable
+            gen_live: s.gen_durable
+            gen_durable: s.gen_durable
+        })
+        for ns in nexts {
+            let k = pack_cas_state(ns)
+            if !seen.contains(k) {
+                let _ = seen.insert(k)
+                q.push(ns)
+            }
+        }
+    }
+    (true, seen.len())
+}
+
+test "exhaustive BFS proves durable CAS generation commit never exposes unsynced state" {
+    let (ok, states) = explore_cas_model(false)
+    assert ok
+    assert states >= 6u64
+}
+
+test "exhaustive BFS catches missing sync_dir_os mutation before publish" {
+    let (ok, _states) = explore_cas_model(true)
+    assert !ok
+}

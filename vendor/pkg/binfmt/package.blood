@@ -1,0 +1,5 @@
+Package {
+    name: "binfmt"
+    src: "."
+    caps: []
+}

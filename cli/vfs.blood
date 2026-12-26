@@ -1,0 +1,216 @@
+/// Adaptive cross-OS VFS capability probe (`ir.fs.FsCaps`) and audited SHA-256 leaf.
+/// Routes virtual `SimFs`/`MemFs` calls cleanly through `std.sys.Fs` so `sim_fs_cut_sweep`
+/// proves the real production code path.
+namespace ir
+
+pub const FS_MAGIC_EXT4: u64 = 0xEF53u64
+pub const FS_MAGIC_BTRFS: u64 = 0x9123_683Eu64
+pub const FS_MAGIC_XFS: u64 = 0x5846_5342u64
+pub const FS_MAGIC_TMPFS: u64 = 0x0102_1994u64
+pub const FS_MAGIC_LUSTRE: u64 = 0x0BD0_0BD0u64
+pub const FS_MAGIC_GPFS: u64 = 0x4750_4653u64
+pub const FS_MAGIC_NFS: u64 = 0x6969u64
+pub const FS_MAGIC_EROFS: u64 = 0xE0F5_E1E2u64
+pub const FS_MAGIC_OVERLAYFS: u64 = 0x794C_7630u64
+pub const FS_MAGIC_FUSE: u64 = 0x6573_5546u64
+pub const FS_MAGIC_APFS: u64 = 0x4150_4653u64
+pub const FS_MAGIC_NTFS: u64 = 0x4E54_4653u64
+pub const FS_MAGIC_REFS: u64 = 0x5265_4653u64
+
+@derive(Eq, Show, Copy)
+pub enum StorageMode {
+    Hardlink
+    Reflink
+    IrPackPerWheel
+    IrPackMerged
+}
+
+@derive(Eq, Show, Copy)
+pub struct FsCaps {
+    pub magic: u64
+    pub dev: u64
+    pub bsize: u64
+    pub mode: StorageMode
+    pub max_links_cap: u64
+}
+
+pub extern service IrVfsSys {
+    fn ir_vfs_probe_fs(
+        path: std.ffi.CStr,
+        mut out_magic: u64,
+        mut out_dev: u64,
+        mut out_bsize: u64,
+        mut out_flags: u64,
+    ) -> i32 = "ir_vfs_probe_fs";
+    fn ir_vfs_clone_or_link(
+        src: std.ffi.CStr,
+        dst: std.ffi.CStr,
+        prefer_reflink: i32,
+    ) -> i32 = "ir_vfs_clone_or_link";
+    fn ir_vfs_chmod(path: std.ffi.CStr, mode: u32) -> i32 = "ir_vfs_chmod";
+    fn ir_vfs_sha256_audited(
+        data: [u8],
+        mut out32: [u8],
+    ) -> i32 = "ir_vfs_sha256_audited";
+    fn ir_vfs_invoked_as_irx() -> i32 = "ir_vfs_invoked_as_irx";
+    fn ir_vfs_host_abi_info(
+        mut out_glibc_maj: u32,
+        mut out_glibc_min: u32,
+        mut out_x86_level: u32,
+    ) -> i32 = "ir_vfs_host_abi_info";
+    fn ir_vfs_zstd_compress_fast(
+        src: [u8],
+        mut dst: [u8],
+        level: i32,
+        mut out_written: u64,
+    ) -> i32 = "ir_vfs_zstd_compress_fast";
+}
+
+pub fn vfs_invoked_as_irx() -> bool needs { IrVfsSys } {
+    IrVfsSys.ir_vfs_invoked_as_irx() != 0i32
+}
+
+pub fn vfs_host_abi_info() -> (u32, u32, u32) needs { IrVfsSys } {
+    let maj: u32 = 0u32
+    let min: u32 = 0u32
+    let lvl: u32 = 1u32
+    let _ = IrVfsSys.ir_vfs_host_abi_info(mut maj, mut min, mut lvl)
+    (maj, min, lvl)
+}
+
+pub fn vfs_zstd_compress_fast(src: [u8], level: i32) -> Option<Vec<u8>> needs { IrVfsSys } {
+    let cap = src.len() + (src.len() / 64u64) + 256u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let written: u64 = 0u64
+    let rc = IrVfsSys.ir_vfs_zstd_compress_fast(src, mut buf.items.slice_mut(0u64, cap), level, mut written)
+    if rc != 0i32 { return .None }
+    .Some(buf.slice(0u64, written))
+}
+
+pub fn fs_magic_name(magic: u64) -> str {
+    if magic == FS_MAGIC_EXT4 { return "ext4" }
+    if magic == FS_MAGIC_BTRFS { return "btrfs" }
+    if magic == FS_MAGIC_XFS { return "xfs" }
+    if magic == FS_MAGIC_TMPFS { return "tmpfs" }
+    if magic == FS_MAGIC_LUSTRE { return "lustre" }
+    if magic == FS_MAGIC_GPFS { return "gpfs" }
+    if magic == FS_MAGIC_NFS { return "nfs" }
+    if magic == FS_MAGIC_EROFS { return "erofs" }
+    if magic == FS_MAGIC_OVERLAYFS { return "overlayfs" }
+    if magic == FS_MAGIC_FUSE { return "fuse" }
+    if magic == FS_MAGIC_APFS { return "apfs" }
+    if magic == FS_MAGIC_NTFS { return "ntfs" }
+    if magic == FS_MAGIC_REFS { return "refs" }
+    "unknown"
+}
+
+pub fn classify_fs_magic(magic: u64) -> (StorageMode, u64) {
+    if magic == FS_MAGIC_BTRFS || magic == FS_MAGIC_XFS || magic == FS_MAGIC_APFS || magic == FS_MAGIC_REFS {
+        return (StorageMode.Reflink, 60_000u64)
+    }
+    if magic == FS_MAGIC_NTFS {
+        return (StorageMode.IrPackPerWheel, 1_020u64)
+    }
+    if magic == FS_MAGIC_LUSTRE || magic == FS_MAGIC_GPFS || magic == FS_MAGIC_NFS {
+        return (StorageMode.IrPackMerged, 60_000u64)
+    }
+    (StorageMode.Hardlink, 60_000u64)
+}
+
+pub fn probe_fs_caps(path: str) -> FsCaps needs { std.sys.Fs, IrVfsSys } {
+    if !std.sys.allows_native_watch() {
+        return FsCaps {
+            magic: FS_MAGIC_EXT4
+            dev: 1u64
+            bsize: 4096u64
+            mode: StorageMode.Hardlink
+            max_links_cap: 60_000u64
+        }
+    }
+    let out_magic: u64 = 0u64
+    let out_dev: u64 = 0u64
+    let out_bsize: u64 = 4096u64
+    let out_flags: u64 = 0u64
+    let rc: i32 = provide { std.mem.Arena } {
+        let cs_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
+        if cs_o is .Some(cs) {
+            IrVfsSys.ir_vfs_probe_fs(cs, mut out_magic, mut out_dev, mut out_bsize, mut out_flags)
+        } else {
+            -1i32
+        }
+    }
+    if rc != 0i32 {
+        return FsCaps {
+            magic: 0u64
+            dev: 0u64
+            bsize: 4096u64
+            mode: StorageMode.Hardlink
+            max_links_cap: 60_000u64
+        }
+    }
+    let (mode, cap) = classify_fs_magic(out_magic)
+    FsCaps { magic: out_magic, dev: out_dev, bsize: out_bsize, mode, max_links_cap: cap }
+}
+
+/// Links or reflinks `src` to `dst`.
+/// Returns: `0` linked, `1` reflinked, `-31` hardlink cap (`EMLINK`/NTFS `1142`),
+/// `-17` exists, `-18` cross-device, `-13` busy/locked, other `< 0` negated errno.
+pub fn vfs_link_or_clone(src: str, dst: str, prefer_reflink: bool) -> i32 needs { std.sys.Fs, IrVfsSys } {
+    if !std.sys.allows_native_watch() {
+        let res = try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))
+        match res {
+            .Ok(_) => return 0i32
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.Exists => return -17i32
+                    std.sys.IoKind.Denied => return -13i32
+                    std.sys.IoKind.Other { code } => return -code
+                    _ => return -5i32
+                }
+            }
+        }
+    }
+    provide { std.mem.Arena } {
+        let csrc_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(src)
+        let cdst_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(dst)
+        if csrc_o is .Some(csrc) && cdst_o is .Some(cdst) {
+            let pref: i32 = if prefer_reflink { 1i32 } else { 0i32 }
+            IrVfsSys.ir_vfs_clone_or_link(csrc, cdst, pref)
+        } else {
+            -22i32
+        }
+    }
+}
+
+pub fn vfs_chmod_best_effort(path: str, mode: u32) needs { std.sys.Fs, IrVfsSys } {
+    if !std.sys.allows_native_watch() { return }
+    let _ = provide { std.mem.Arena } {
+        let cs_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
+        if cs_o is .Some(cs) {
+            IrVfsSys.ir_vfs_chmod(cs, mode)
+        } else {
+            -1i32
+        }
+    }
+}
+
+/// Computes SHA-256 via audited OS crypto (`libcrypto.so.3` lazy `dlopen` / `CommonCrypto` / `BCrypt`).
+pub fn vfs_sha256_audited(data: [u8]) -> Option<[u8; 32]> needs { IrVfsSys } {
+    let buf: Vec<u8> = Vec.filled(32u64, 0u8)
+    let rc = IrVfsSys.ir_vfs_sha256_audited(data, mut buf.items.slice_mut(0u64, 32u64))
+    if rc != 0i32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = buf[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Renames a locked/existing destination into `trash_dir` so a replacement link can succeed.
+pub fn vfs_move_aside_to_trash(target: str, trash_dir: str, nonce: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(trash_dir)?
+    let dst = std.path.join(trash_dir, "stale-${nonce}.old")
+    std.sys.Fs.rename(target, dst)?
+}

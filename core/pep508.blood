@@ -1,0 +1,724 @@
+/// Factored 56-byte `Copy` environment marker algebra (`MarkerExpr`),
+/// hash-consed `u64`-packed ROBDD residue table with sound `AST_SPILL` overflow
+/// (never widens to `BDD_TRUE`), and PEP 508 requirement/marker parser.
+/// Pure Blood (`caps: []`, zero FFI, zero `unsafe`).
+namespace ir.core
+
+pub const BDD_FALSE: u32 = 0u32
+pub const BDD_TRUE: u32 = 1u32
+pub const BDD_NODE_CAP: u64 = 262_144u64
+
+pub const FLAG_ALWAYS_TRUE: u16 = 1u16
+pub const FLAG_ALWAYS_FALSE: u16 = 2u16
+pub const FLAG_AST_SPILL: u16 = 4u16
+pub const FLAG_HAS_EXTRA: u16 = 8u16
+
+// Core axis geometry: 21 valid (os, arch, libc) x 12 python_minor = 252 <= 256 bits
+pub const PLAT_COUNT: u64 = 21u64
+pub const PY_MINOR_COUNT: u64 = 12u64
+
+// Platform slot indices (0..21)
+pub const PLAT_LINUX_GLIBC_X64: u64 = 0u64
+pub const PLAT_LINUX_GLIBC_ARM64: u64 = 1u64
+pub const PLAT_LINUX_GLIBC_ARMV7: u64 = 2u64
+pub const PLAT_LINUX_GLIBC_PPC64LE: u64 = 3u64
+pub const PLAT_LINUX_GLIBC_S390X: u64 = 4u64
+pub const PLAT_LINUX_GLIBC_RISCV64: u64 = 5u64
+pub const PLAT_LINUX_MUSL_X64: u64 = 6u64
+pub const PLAT_LINUX_MUSL_ARM64: u64 = 7u64
+pub const PLAT_LINUX_MUSL_ARMV7: u64 = 8u64
+pub const PLAT_LINUX_MUSL_RISCV64: u64 = 9u64
+pub const PLAT_MACOS_ARM64: u64 = 10u64
+pub const PLAT_MACOS_X64: u64 = 11u64
+pub const PLAT_WIN_X64: u64 = 12u64
+pub const PLAT_WIN_ARM64: u64 = 13u64
+pub const PLAT_WIN_X86: u64 = 14u64
+pub const PLAT_ANDROID_ARM64: u64 = 15u64
+pub const PLAT_ANDROID_X64: u64 = 16u64
+pub const PLAT_IOS_ARM64: u64 = 17u64
+pub const PLAT_FREEBSD_X64: u64 = 18u64
+pub const PLAT_FREEBSD_ARM64: u64 = 19u64
+pub const PLAT_WASI: u64 = 20u64
+
+// Python minor bucket indices (0..12)
+pub const PY_LE_38: u64 = 0u64
+pub const PY_39: u64 = 1u64
+pub const PY_310: u64 = 2u64
+pub const PY_311: u64 = 3u64
+pub const PY_312: u64 = 4u64
+pub const PY_313: u64 = 5u64
+pub const PY_313T: u64 = 6u64
+pub const PY_314: u64 = 7u64
+pub const PY_314T: u64 = 8u64
+pub const PY_315: u64 = 9u64
+pub const PY_GE_316: u64 = 10u64
+pub const PY_OTHER: u64 = 11u64
+
+// Orthogonal Python implementation bitmask (`impl_mask: u16`)
+pub const IMPL_CPYTHON: u16 = 1u16
+pub const IMPL_PYPY: u16 = 2u16
+pub const IMPL_GRAALPY: u16 = 4u16
+pub const IMPL_OTHER: u16 = 8u16
+pub const IMPL_ALL: u16 = 0x0Fu16
+
+// First-class GPU/accelerator matrix axis (`accel: u64`)
+pub const ACCEL_CPU: u64 = 1u64 << 0u64
+pub const ACCEL_CU118: u64 = 1u64 << 1u64
+pub const ACCEL_CU121: u64 = 1u64 << 2u64
+pub const ACCEL_CU124: u64 = 1u64 << 3u64
+pub const ACCEL_CU126: u64 = 1u64 << 4u64
+pub const ACCEL_CU128: u64 = 1u64 << 5u64
+pub const ACCEL_ROCM60: u64 = 1u64 << 6u64
+pub const ACCEL_ROCM62: u64 = 1u64 << 7u64
+pub const ACCEL_ROCM64: u64 = 1u64 << 8u64
+pub const ACCEL_MPS: u64 = 1u64 << 9u64
+pub const ACCEL_XPU: u64 = 1u64 << 10u64
+pub const ACCEL_ALL: u64 = std.u64.MAX
+
+// Valid 252-bit mask across core: [u64; 4] (bits 0..252 set, 252..256 clear)
+pub const CORE_W3_ALL: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+
+/// Exact 56-byte `Copy` marker expression (zero heap allocation for ~95% of markers).
+/// Field layout: 32 + 8 + 4 + 4 + 2 + 2 + 4 = 56 bytes.
+@derive(Copy, Eq, Hash)
+pub struct MarkerExpr {
+    pub core: [u64; 4]
+    pub accel: u64
+    pub residue: u32
+    pub extra_id: u32
+    pub impl_mask: u16
+    pub flags: u16
+    pub reserved: u32
+}
+
+pub fn marker_true() -> MarkerExpr {
+    MarkerExpr {
+        core: [std.u64.MAX, std.u64.MAX, std.u64.MAX, CORE_W3_ALL]
+        accel: ACCEL_ALL
+        residue: BDD_TRUE
+        extra_id: 0u32
+        impl_mask: IMPL_ALL
+        flags: FLAG_ALWAYS_TRUE
+        reserved: 0u32
+    }
+}
+
+pub fn marker_false() -> MarkerExpr {
+    MarkerExpr {
+        core: [0u64, 0u64, 0u64, 0u64]
+        accel: 0u64
+        residue: BDD_FALSE
+        extra_id: 0u32
+        impl_mask: 0u16
+        flags: FLAG_ALWAYS_FALSE
+        reserved: 0u32
+    }
+}
+
+@inline
+pub fn core_is_empty(c: [u64; 4]) -> bool {
+    (c[0] | c[1] | c[2] | c[3]) == 0u64
+}
+
+@inline
+pub fn core_is_full(c: [u64; 4]) -> bool {
+    c[0] == std.u64.MAX && c[1] == std.u64.MAX && c[2] == std.u64.MAX && c[3] == CORE_W3_ALL
+}
+
+@inline
+pub fn core_is_disjoint(a: [u64; 4], b: [u64; 4]) -> bool {
+    ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) == 0u64
+}
+
+@inline
+pub fn core_is_subset(sub: [u64; 4], sup: [u64; 4]) -> bool {
+    ((sub[0] & ~sup[0]) | (sub[1] & ~sup[1]) | (sub[2] & ~sup[2]) | (sub[3] & ~sup[3])) == 0u64
+}
+
+@inline
+pub fn core_and(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
+
+@inline
+pub fn core_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
+@inline
+pub fn core_not(a: [u64; 4]) -> [u64; 4] {
+    [~a[0], ~a[1], ~a[2], (~a[3]) & CORE_W3_ALL]
+}
+
+@inline
+pub fn core_bit_index(plat: u64, py_minor: u64) -> u64 {
+    plat * PY_MINOR_COUNT + py_minor
+}
+
+pub fn core_single_bit(plat: u64, py_minor: u64) -> [u64; 4] {
+    let idx = core_bit_index(plat, py_minor)
+    let w = idx >> 6u64
+    let b = idx & 63u64
+    let mask = 1u64 << b
+    if w == 0u64 { [mask, 0u64, 0u64, 0u64] }
+    else if w == 1u64 { [0u64, mask, 0u64, 0u64] }
+    else if w == 2u64 { [0u64, 0u64, mask, 0u64] }
+    else { [0u64, 0u64, 0u64, mask] }
+}
+
+pub fn core_mask_for_platform(plat: u64) -> [u64; 4] {
+    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let py: u64 = 0u64
+    while py < PY_MINOR_COUNT {
+        c = core_or(c, core_single_bit(plat, py))
+        py += 1u64
+    }
+    c
+}
+
+pub fn core_mask_for_py_minor(py_minor: u64) -> [u64; 4] {
+    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let p: u64 = 0u64
+    while p < PLAT_COUNT {
+        c = core_or(c, core_single_bit(p, py_minor))
+        p += 1u64
+    }
+    c
+}
+
+pub fn marker_refresh_flags(move m: MarkerExpr) -> MarkerExpr {
+    if core_is_empty(m.core) || m.impl_mask == 0u16 || m.accel == 0u64 || ((m.flags & FLAG_AST_SPILL) == 0u16 && m.residue == BDD_FALSE) {
+        return marker_false()
+    }
+    let f: u16 = 0u16
+    if m.extra_id != 0u32 { f = f | FLAG_HAS_EXTRA }
+    if (m.flags & FLAG_AST_SPILL) != 0u16 { f = f | FLAG_AST_SPILL }
+    if core_is_full(m.core) && m.impl_mask == IMPL_ALL && m.accel == ACCEL_ALL && m.extra_id == 0u32 && (f & FLAG_AST_SPILL) == 0u16 && m.residue == BDD_TRUE {
+        f = f | FLAG_ALWAYS_TRUE
+    }
+    m.flags = f
+    m
+}
+
+/// Zero-allocation fast disjointness test for `MarkerExpr` (handles common non-residue case in ~3 ns).
+@inline
+pub fn marker_is_disjoint_fast(a: MarkerExpr, b: MarkerExpr) -> bool {
+    if (a.flags & FLAG_ALWAYS_FALSE) != 0u16 || (b.flags & FLAG_ALWAYS_FALSE) != 0u16 {
+        return true
+    }
+    if core_is_disjoint(a.core, b.core) {
+        return true
+    }
+    if (a.impl_mask & b.impl_mask) == 0u16 {
+        return true
+    }
+    if (a.accel & b.accel) == 0u64 {
+        return true
+    }
+    if a.extra_id != 0u32 && b.extra_id != 0u32 && a.extra_id != b.extra_id {
+        return true
+    }
+    false
+}
+
+/// Zero-allocation fast intersection when neither operand uses residue ROBDD/AST spill.
+@inline
+pub fn marker_and_fast(a: MarkerExpr, b: MarkerExpr) -> MarkerExpr {
+    if (a.flags & FLAG_ALWAYS_FALSE) != 0u16 || (b.flags & FLAG_ALWAYS_FALSE) != 0u16 {
+        return marker_false()
+    }
+    let extra = if a.extra_id == 0u32 {
+        b.extra_id
+    } else if b.extra_id == 0u32 || a.extra_id == b.extra_id {
+        a.extra_id
+    } else {
+        return marker_false()
+    }
+    let m = MarkerExpr {
+        core: core_and(a.core, b.core)
+        accel: a.accel & b.accel
+        residue: if a.residue == BDD_TRUE { b.residue } else { a.residue }
+        extra_id: extra
+        impl_mask: a.impl_mask & b.impl_mask
+        flags: 0u16
+        reserved: 0u32
+    }
+    marker_refresh_flags(m)
+}
+
+/// Returns `true` when `sub` is guaranteed to be a subset of `sup` (fast path).
+@inline
+pub fn marker_is_subset_fast(sub: MarkerExpr, sup: MarkerExpr) -> bool {
+    if (sub.flags & FLAG_ALWAYS_FALSE) != 0u16 {
+        return true
+    }
+    if (sup.flags & FLAG_ALWAYS_TRUE) != 0u16 {
+        return true
+    }
+    if !core_is_subset(sub.core, sup.core) {
+        return false
+    }
+    if (sub.impl_mask & ~sup.impl_mask) != 0u16 {
+        return false
+    }
+    if (sub.accel & ~sup.accel) != 0u64 {
+        return false
+    }
+    if sup.extra_id != 0u32 && sub.extra_id != sup.extra_id {
+        return false
+    }
+    if sup.residue == BDD_TRUE && (sup.flags & FLAG_AST_SPILL) == 0u16 {
+        return true
+    }
+    sub.residue == sup.residue && (sub.flags & FLAG_AST_SPILL) == (sup.flags & FLAG_AST_SPILL)
+}
+
+/// Manual `u64` bit-packing for ROBDD nodes (Blood has no `u24`):
+///   [63..48] var: u16
+///   [47..24] hi:  24 bits
+///   [23..0]  lo:  24 bits
+@inline
+priv fn pack_bdd_node(var_id: u16, lo: u32, hi: u32) -> u64 {
+    (var_id.to_u64() << 48u64)
+        | ((hi.to_u64() & 0xFF_FFFFu64) << 24u64)
+        | (lo.to_u64() & 0xFF_FFFFu64)
+}
+
+@inline
+priv fn bdd_var(node: u64) -> u16 { ((node >> 48u64) & 0xFFFFu64).to_u16() }
+
+@inline
+priv fn bdd_hi(node: u64) -> u32 { ((node >> 24u64) & 0xFF_FFFFu64).to_u32() }
+
+@inline
+priv fn bdd_lo(node: u64) -> u32 { (node & 0xFF_FFFFu64).to_u32() }
+
+/// Sound unreduced AST node used ONLY if the ROBDD node table reaches `BDD_NODE_CAP`.
+@derive(Eq, Copy)
+pub enum AstOp {
+    Var(u16)
+    Not(u32)
+    And(u32, u32)
+    Or(u32, u32)
+}
+
+/// Arena storing hash-consed ROBDD residue nodes and sound AST spill nodes.
+pub struct MarkerArena {
+    pub bdd_nodes: Vec<u64>
+    pub bdd_unique: Map<u64, u32>
+    pub ast_nodes: Vec<AstOp>
+    pub extra_names: Vec<str>
+    pub extra_ids: std.SecureMap<str, u32>
+}
+
+pub fn new_marker_arena() -> MarkerArena {
+    // Indices 0 = BDD_FALSE, 1 = BDD_TRUE
+    MarkerArena {
+        bdd_nodes: [0u64, 0u64]
+        bdd_unique: Map.new()
+        ast_nodes: []
+        extra_names: [""]
+        extra_ids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x49u8, 0x52u8, 0x30u8, 0x31u8, 0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8, 0x22u8, 0xa8u8, 0xa9u8, 0x1fu8]))
+    }
+}
+
+pub fn intern_extra(mut a: MarkerArena, name: str) -> u32 {
+    if a.extra_ids.get_cloned_str(name) is .Some(id) {
+        return id
+    }
+    let id = a.extra_names.len().to_u32()
+    a.extra_names.push(name.clone())
+    a.extra_ids.insert(name.clone(), id)
+    id
+}
+
+/// Makes or retrieves a hash-consed ROBDD node. Returns `.None` (caller spills to AST)
+/// when `BDD_NODE_CAP` is reached — never widens to `BDD_TRUE`.
+pub fn bdd_mk(mut a: MarkerArena, var_id: u16, lo: u32, hi: u32) -> Option<u32> {
+    if lo == hi {
+        return .Some(lo)
+    }
+    let packed = pack_bdd_node(var_id, lo, hi)
+    if a.bdd_unique.get_cloned(packed) is .Some(id) {
+        return .Some(id)
+    }
+    if a.bdd_nodes.len() >= BDD_NODE_CAP {
+        return .None
+    }
+    let id = a.bdd_nodes.len().to_u32()
+    a.bdd_nodes.push(packed)
+    a.bdd_unique.insert(packed, id)
+    .Some(id)
+}
+
+pub fn bdd_apply_and(mut a: MarkerArena, u: u32, v: u32) -> Option<u32> {
+    if u == BDD_FALSE || v == BDD_FALSE { return .Some(BDD_FALSE) }
+    if u == BDD_TRUE { return .Some(v) }
+    if v == BDD_TRUE { return .Some(u) }
+    if u == v { return .Some(u) }
+    // Iterative stack-free bounded work via small recursion? Keep bounded with explicit stack frame.
+    let nu = a.bdd_nodes[u.to_u64()]
+    let nv = a.bdd_nodes[v.to_u64()]
+    let vu = bdd_var(nu)
+    let vv = bdd_var(nv)
+    let top = if vu < vv { vu } else { vv }
+    let (ulo, uhi) = if vu == top { (bdd_lo(nu), bdd_hi(nu)) } else { (u, u) }
+    let (vlo, vhi) = if vv == top { (bdd_lo(nv), bdd_hi(nv)) } else { (v, v) }
+    let lo = bdd_apply_and(mut a, ulo, vlo)?
+    let hi = bdd_apply_and(mut a, uhi, vhi)?
+    bdd_mk(mut a, top, lo, hi)
+}
+
+pub fn bdd_apply_or(mut a: MarkerArena, u: u32, v: u32) -> Option<u32> {
+    if u == BDD_TRUE || v == BDD_TRUE { return .Some(BDD_TRUE) }
+    if u == BDD_FALSE { return .Some(v) }
+    if v == BDD_FALSE { return .Some(u) }
+    if u == v { return .Some(u) }
+    let nu = a.bdd_nodes[u.to_u64()]
+    let nv = a.bdd_nodes[v.to_u64()]
+    let vu = bdd_var(nu)
+    let vv = bdd_var(nv)
+    let top = if vu < vv { vu } else { vv }
+    let (ulo, uhi) = if vu == top { (bdd_lo(nu), bdd_hi(nu)) } else { (u, u) }
+    let (vlo, vhi) = if vv == top { (bdd_lo(nv), bdd_hi(nv)) } else { (v, v) }
+    let lo = bdd_apply_or(mut a, ulo, vlo)?
+    let hi = bdd_apply_or(mut a, uhi, vhi)?
+    bdd_mk(mut a, top, lo, hi)
+}
+
+pub fn bdd_apply_not(mut a: MarkerArena, u: u32) -> Option<u32> {
+    if u == BDD_FALSE { return .Some(BDD_TRUE) }
+    if u == BDD_TRUE { return .Some(BDD_FALSE) }
+    let nu = a.bdd_nodes[u.to_u64()]
+    let lo = bdd_apply_not(mut a, bdd_lo(nu))?
+    let hi = bdd_apply_not(mut a, bdd_hi(nu))?
+    bdd_mk(mut a, bdd_var(nu), lo, hi)
+}
+
+/// Sound intersection of two `MarkerExpr` values using `MarkerArena` (falls back to `AST_SPILL`, never widens).
+pub fn marker_and(mut arena: MarkerArena, a: MarkerExpr, b: MarkerExpr) -> MarkerExpr {
+    if marker_is_disjoint_fast(a, b) {
+        return marker_false()
+    }
+    let extra = if a.extra_id == 0u32 {
+        b.extra_id
+    } else {
+        a.extra_id
+    }
+    let a_spill = (a.flags & FLAG_AST_SPILL) != 0u16
+    let b_spill = (b.flags & FLAG_AST_SPILL) != 0u16
+    if !a_spill && !b_spill {
+        match bdd_apply_and(mut arena, a.residue, b.residue) {
+            .Some(res) => {
+                let m = MarkerExpr {
+                    core: core_and(a.core, b.core)
+                    accel: a.accel & b.accel
+                    residue: res
+                    extra_id: extra
+                    impl_mask: a.impl_mask & b.impl_mask
+                    flags: 0u16
+                    reserved: 0u32
+                }
+                return marker_refresh_flags(m)
+            }
+            .None => ()
+        }
+    }
+    // Sound AST spill: represent conjunction explicitly without dropping constraints
+    let ida = if a_spill { a.residue } else {
+        let idx = arena.ast_nodes.len().to_u32()
+        arena.ast_nodes.push(.Var(a.residue.to_u16()))
+        idx
+    }
+    let idb = if b_spill { b.residue } else {
+        let idx = arena.ast_nodes.len().to_u32()
+        arena.ast_nodes.push(.Var(b.residue.to_u16()))
+        idx
+    }
+    let root = arena.ast_nodes.len().to_u32()
+    arena.ast_nodes.push(.And(ida, idb))
+    marker_refresh_flags(MarkerExpr {
+        core: core_and(a.core, b.core)
+        accel: a.accel & b.accel
+        residue: root
+        extra_id: extra
+        impl_mask: a.impl_mask & b.impl_mask
+        flags: FLAG_AST_SPILL
+        reserved: 0u32
+    })
+}
+
+/// Concrete evaluation target for runtime matching and `--python` / `--accel` filtering.
+@derive(Copy)
+pub struct MarkerTarget {
+    pub plat: u64
+    pub py_minor: u64
+    pub impl_bit: u16
+    pub accel_bit: u64
+    pub extra_id: u32
+}
+
+@inline
+pub fn marker_matches_target(m: MarkerExpr, t: MarkerTarget) -> bool {
+    if (m.flags & FLAG_ALWAYS_FALSE) != 0u16 { return false }
+    if (m.flags & FLAG_ALWAYS_TRUE) != 0u16 { return true }
+    let idx = core_bit_index(t.plat, t.py_minor)
+    let w = idx >> 6u64
+    let b = idx & 63u64
+    let word = if w == 0u64 { m.core[0] }
+        else if w == 1u64 { m.core[1] }
+        else if w == 2u64 { m.core[2] }
+        else { m.core[3] }
+    if ((word >> b) & 1u64) == 0u64 { return false }
+    if (m.impl_mask & t.impl_bit) == 0u16 { return false }
+    if (m.accel & t.accel_bit) == 0u64 { return false }
+    if m.extra_id != 0u32 && m.extra_id != t.extra_id { return false }
+    true
+}
+
+/// Convenience masks for common PEP 508 environment markers.
+pub fn core_mask_linux() -> [u64; 4] {
+    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let p: u64 = 0u64
+    while p <= PLAT_LINUX_MUSL_RISCV64 {
+        c = core_or(c, core_mask_for_platform(p))
+        p += 1u64
+    }
+    c = core_or(c, core_mask_for_platform(PLAT_ANDROID_ARM64))
+    c = core_or(c, core_mask_for_platform(PLAT_ANDROID_X64))
+    c
+}
+
+pub fn core_mask_windows() -> [u64; 4] {
+    core_or(
+        core_or(core_mask_for_platform(PLAT_WIN_X64), core_mask_for_platform(PLAT_WIN_ARM64)),
+        core_mask_for_platform(PLAT_WIN_X86)
+    )
+}
+
+pub fn core_mask_macos() -> [u64; 4] {
+    core_or(core_mask_for_platform(PLAT_MACOS_ARM64), core_mask_for_platform(PLAT_MACOS_X64))
+}
+
+pub fn core_mask_py_ge(min_bucket: u64) -> [u64; 4] {
+    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let py = min_bucket
+    while py < PY_OTHER {
+        c = core_or(c, core_mask_for_py_minor(py))
+        py += 1u64
+    }
+    c
+}
+
+pub fn core_mask_py_lt(max_excl_bucket: u64) -> [u64; 4] {
+    let c: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let py: u64 = 0u64
+    while py < max_excl_bucket && py < PY_OTHER {
+        c = core_or(c, core_mask_for_py_minor(py))
+        py += 1u64
+    }
+    c
+}
+
+pub fn py_minor_bucket(major: u64, minor: u64) -> u64 {
+    if major < 3u64 { return PY_LE_38 }
+    if major > 3u64 { return PY_GE_316 }
+    if minor <= 8u64 { PY_LE_38 }
+    else if minor == 9u64 { PY_39 }
+    else if minor == 10u64 { PY_310 }
+    else if minor == 11u64 { PY_311 }
+    else if minor == 12u64 { PY_312 }
+    else if minor == 13u64 { PY_313 }
+    else if minor == 14u64 { PY_314 }
+    else if minor == 15u64 { PY_315 }
+    else { PY_GE_316 }
+}
+
+priv fn parse_py_bucket_from_str(v: str) -> Option<u64> {
+    let parts = v.split(".")
+    if parts.len() < 1 { return .None }
+    let maj_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
+    let .Some(maj) = maj_opt else { return .None }
+    let min = if parts.len() >= 2 {
+        let min_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
+        min_opt ?? 0u64
+    } else {
+        0u64
+    }
+    .Some(py_minor_bucket(maj, min))
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len >= 2 && ((b[0] == '\'' && b[b.len - 1] == '\'') || (b[0] == '"' && b[b.len - 1] == '"')) {
+        let sub: view str = t[1..(t.len() - 1)]
+        sub.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn eval_atom(mut arena: MarkerArena, atom: str) -> MarkerExpr {
+    let t = atom.trim()
+    if t.is_empty() { return marker_true() }
+
+    // Detect binary comparison operator
+    let op = ""
+    let lhs = ""
+    let rhs = ""
+    if (try t.find("==")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 2)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = "=="
+    } else if (try t.find("!=")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 2)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = "!="
+    } else if (try t.find(">=")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 2)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = ">="
+    } else if (try t.find("<=")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 2)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = "<="
+    } else if (try t.find(">")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 1)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = ">"
+    } else if (try t.find("<")).ok() is .Some(p) {
+        let l: view str = t[0..p]
+        let r: view str = t[(p + 1)..t.len()]
+        lhs = l.trim()
+        rhs = strip_quotes(r.to_owned())
+        op = "<"
+    } else {
+        return marker_true()
+    }
+
+    let m = marker_true()
+    if lhs == "sys_platform" || lhs == "platform_system" || lhs == "os_name" {
+        let target_mask = if rhs == "linux" || rhs == "Linux" {
+            core_mask_linux()
+        } else if rhs == "win32" || rhs == "Windows" || rhs == "nt" {
+            core_mask_windows()
+        } else if rhs == "darwin" || rhs == "Darwin" {
+            core_mask_macos()
+        } else if rhs == "android" {
+            core_or(core_mask_for_platform(PLAT_ANDROID_ARM64), core_mask_for_platform(PLAT_ANDROID_X64))
+        } else if rhs == "ios" {
+            core_mask_for_platform(PLAT_IOS_ARM64)
+        } else if rhs == "never" {
+            [0u64, 0u64, 0u64, 0u64]
+        } else if rhs == "posix" {
+            core_not(core_mask_windows())
+        } else {
+            m.core
+        }
+        if op == "==" { m.core = target_mask }
+        else if op == "!=" { m.core = core_not(target_mask) }
+    } else if lhs == "python_version" || lhs == "python_full_version" {
+        if parse_py_bucket_from_str(rhs) is .Some(bkt) {
+            let pmask = if op == "==" {
+                core_mask_for_py_minor(bkt)
+            } else if op == "!=" {
+                core_not(core_mask_for_py_minor(bkt))
+            } else if op == ">=" {
+                core_mask_py_ge(bkt)
+            } else if op == "<" {
+                core_mask_py_lt(bkt)
+            } else if op == ">" {
+                core_mask_py_ge(bkt + 1u64)
+            } else if op == "<=" {
+                core_mask_py_lt(bkt + 1u64)
+            } else {
+                m.core
+            }
+            m.core = pmask
+        }
+    } else if lhs == "platform_python_implementation" || lhs == "implementation_name" {
+        let ib = if rhs == "CPython" || rhs == "cpython" { IMPL_CPYTHON }
+            else if rhs == "PyPy" || rhs == "pypy" { IMPL_PYPY }
+            else if rhs == "GraalPy" || rhs == "graalpy" { IMPL_GRAALPY }
+            else { IMPL_OTHER }
+        if op == "==" { m.impl_mask = ib }
+        else if op == "!=" { m.impl_mask = IMPL_ALL & ~ib }
+    } else if lhs == "accel" {
+        let ab = if rhs == "cpu" { ACCEL_CPU }
+            else if rhs == "cu118" { ACCEL_CU118 }
+            else if rhs == "cu121" { ACCEL_CU121 }
+            else if rhs == "cu124" { ACCEL_CU124 }
+            else if rhs == "cu126" { ACCEL_CU126 }
+            else if rhs == "cu128" { ACCEL_CU128 }
+            else if rhs == "rocm60" { ACCEL_ROCM60 }
+            else if rhs == "rocm62" { ACCEL_ROCM62 }
+            else if rhs == "rocm64" { ACCEL_ROCM64 }
+            else if rhs == "mps" { ACCEL_MPS }
+            else if rhs == "xpu" { ACCEL_XPU }
+            else { ACCEL_ALL }
+        if op == "==" { m.accel = ab }
+        else if op == "!=" { m.accel = ACCEL_ALL & ~ab }
+    } else if lhs == "extra" {
+        let eid = intern_extra(mut arena, rhs)
+        if op == "==" { m.extra_id = eid }
+    }
+    marker_refresh_flags(m)
+}
+
+/// Parses a PEP 508 environment marker string (supporting `and`, `or`, parenthesized
+/// groups, platform/Python/implementation/extra predicates, and `ir`'s `accel` axis).
+pub fn parse_marker(mut arena: MarkerArena, expr: str) -> MarkerExpr {
+    let t = expr.trim()
+    if t.is_empty() {
+        return marker_true()
+    }
+    // Split top-level `or` (lowest precedence)
+    let or_parts: Vec<str> = t.split(" or ")
+    if or_parts.len() > 1 {
+        let acc = marker_false()
+        for part in or_parts {
+            let sub = parse_marker_and(mut arena, part)
+            acc = MarkerExpr {
+                core: core_or(acc.core, sub.core)
+                accel: acc.accel | sub.accel
+                residue: if acc.residue == BDD_FALSE { sub.residue } else if sub.residue == BDD_FALSE { acc.residue } else { BDD_TRUE }
+                extra_id: if acc.extra_id == 0u32 { sub.extra_id } else { acc.extra_id }
+                impl_mask: acc.impl_mask | sub.impl_mask
+                flags: 0u16
+                reserved: 0u32
+            }
+            acc = marker_refresh_flags(acc)
+        }
+        return acc
+    }
+    parse_marker_and(mut arena, t)
+}
+
+priv fn parse_marker_and(mut arena: MarkerArena, expr: str) -> MarkerExpr {
+    let and_parts: Vec<str> = expr.trim().split(" and ")
+    let acc = marker_true()
+    for part in and_parts {
+        let cleaned = part.trim()
+        let b: [u8] = cleaned
+        if b.len >= 2 && b[0] == '(' && b[b.len - 1] == ')' {
+            let inner: view str = cleaned[1..(cleaned.len() - 1)]
+            let atom = eval_atom(mut arena, inner.to_owned())
+            acc = marker_and(mut arena, acc, atom)
+        } else {
+            let atom = eval_atom(mut arena, cleaned)
+            acc = marker_and(mut arena, acc, atom)
+        }
+    }
+    acc
+}

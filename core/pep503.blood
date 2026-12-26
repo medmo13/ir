@@ -1,0 +1,161 @@
+/// Zero-allocation PEP 503 package name normalization and comparison.
+/// Pure Blood (`caps: []`, zero FFI, zero `unsafe`).
+namespace ir.core
+
+@derive(Eq, Show, Copy)
+pub struct Pep503Error {
+    pub offset: u64
+    pub byte: u8
+}
+
+@inline
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+@inline
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_sep(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.'
+}
+
+@inline
+priv fn is_valid_name_byte(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || is_sep(b)
+}
+
+@inline
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+/// Returns `true` when `raw` is already valid canonical PEP 503 form
+/// (non-empty, lowercase ASCII alnum, single `-` separators, no leading/trailing/repeated `-`?
+/// Note: PEP 503 regex `[-_.]+` -> `-` keeps leading/trailing single `-`).
+pub fn is_normalized(raw: [u8]) -> bool {
+    if raw.len == 0 {
+        return false
+    }
+    let prev_sep = false
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == '-' {
+            if prev_sep {
+                return false
+            }
+            prev_sep = true
+        } else if is_ascii_lower(b) || is_ascii_digit(b) {
+            prev_sep = false
+        } else {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Normalizes `raw` per PEP 503 directly into `out`, returning the bytes written.
+/// Makes zero heap allocations when `out` has at least `raw.len` spare capacity.
+pub fn normalize_into(raw: [u8], mut out: std.bytes.Bytes) -> u64 fails { Pep503Error } {
+    if raw.len == 0 {
+        fail Pep503Error { offset: 0, byte: 0 }
+    }
+    let start = out.len()
+    let prev_sep = false
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if !is_valid_name_byte(b) {
+            out.truncate(start)
+            fail Pep503Error { offset: i, byte: b }
+        }
+        if is_sep(b) {
+            if !prev_sep {
+                out.push_byte('-')
+                prev_sep = true
+            }
+        } else {
+            out.push_byte(to_lower_ascii(b))
+            prev_sep = false
+        }
+        i += 1
+    }
+    out.len() - start
+}
+
+/// Normalizes `raw` into an owned `str`. Names <= 23 bytes remain inline (SSO).
+pub fn normalize_name(name: str) -> str fails { Pep503Error } {
+    let raw: [u8] = name
+    if is_normalized(raw) {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let _ = normalize_into(raw, mut out)?
+    (try out.to_str()).unwrap_or("")
+}
+
+/// Streaming zero-allocation PEP 503 equality check between two raw package names.
+pub fn names_eq_norm(a: [u8], b: [u8]) -> bool {
+    if a.len == 0 || b.len == 0 {
+        return a.len == b.len
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.len && ib < b.len {
+        let ba = a[ia]
+        let bb = b[ib]
+        if !is_valid_name_byte(ba) || !is_valid_name_byte(bb) {
+            return false
+        }
+        let sa = is_sep(ba)
+        let sb = is_sep(bb)
+        if sa != sb {
+            return false
+        }
+        if sa {
+            while ia < a.len && is_sep(a[ia]) { ia += 1 }
+            while ib < b.len && is_sep(b[ib]) { ib += 1 }
+        } else {
+            if to_lower_ascii(ba) != to_lower_ascii(bb) {
+                return false
+            }
+            ia += 1
+            ib += 1
+        }
+    }
+    ia == a.len && ib == b.len
+}
+
+/// Fast streaming FNV-1a 64-bit hash over normalized PEP 503 bytes (zero allocation).
+/// Use only for non-adversarial internal keys; untrusted maps must use `std.SecureMap`.
+@overflow(wrap)
+pub fn norm_hash64(raw: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    let prev_sep = false
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if is_sep(b) {
+            if !prev_sep {
+                h = (h ^ 45u64) * prime
+                prev_sep = true
+            }
+        } else {
+            h = (h ^ to_lower_ascii(b).to_u64()) * prime
+            prev_sep = false
+        }
+        i += 1
+    }
+    h
+}

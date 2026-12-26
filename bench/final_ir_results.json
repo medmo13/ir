@@ -1,0 +1,53 @@
+{
+  "versions": {
+    "ir": "ir 0.0.15 (Blood 0.0.22)",
+    "uv": "uv 0.11.19 (x86_64-unknown-linux-gnu)",
+    "python": "3.14.4"
+  },
+  "binary_bytes": {
+    "ir": 3034424,
+    "uv": 60184464
+  },
+  "install_29w_966py_ms": {
+    "pip": 345.39,
+    "uv_compile_bytecode": 130.513,
+    "ir_hardlink_compile_bytecode": 20.121,
+    "ir_irpack_merged": 7.916
+  },
+  "lock_check": {
+    "project": "hermes-agent",
+    "uv_lock_bytes": 1251371,
+    "ir_lock_bin_bytes": 35674,
+    "uv_check_ms": 48.641,
+    "ir_check_ms": 1.215,
+    "speedup": 40.03
+  },
+  "cold_import_966_ms": {
+    "std_venv": 37.433,
+    "irpack_merged": 23.518
+  },
+  "lazy_import_180mods_ms": {
+    "eager": 16.919,
+    "lazy": 18.541
+  },
+  "differentiators": {
+    "http_pep691_fetch_ok": true,
+    "http_tamper_rejected": true,
+    "offline_net_loaded": false,
+    "ir_undo_us": 378,
+    "ir_doctor_us": 846,
+    "ir_doctor_scanned": 1,
+    "ir_audit_alerts": 1,
+    "ir_bundle_pruned_files": 30,
+    "ir_bundle_pruned_bytes": 82394,
+    "ir_bundle_zip_bytes": 143420,
+    "ir_bundle_elapsed_us": 8819,
+    "ir_oci_reproducible": true,
+    "ir_oci_elapsed_us": 7700,
+    "ir_oci_layers": 4,
+    "ir_oci_digest": "sha256:2142299a7e9e5fe788c649e523bbdc8bf6160255e56370665e07301d0e148eeb",
+    "ir_notebook_headless_ok": true,
+    "ir_mcp_stdio_ok": true,
+    "ir_sandbox_status": "blocked-by-kernel"
+  }
+}

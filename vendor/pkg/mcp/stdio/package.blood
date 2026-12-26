@@ -1,0 +1,6 @@
+Package {
+    name: "mcp.stdio"
+    src: "."
+    caps: [.Stdio]
+    deps: [Dep { name: "mcp", caps: [] }]
+}

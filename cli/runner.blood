@@ -1,0 +1,223 @@
+/// `.ir-stamp` runner (`ir run`), PEP 723 inline `# /// script` support,
+/// zero-ZMQ headless Jupyter `.ipynb` executor, and `irx` / `ir tool run`.
+namespace ir
+
+priv fn extract_pep723_deps(src: str) -> Vec<str> {
+    let deps: Vec<str> = []
+    let in_blk = false
+    let buf = std.bytes.Bytes.new()
+    for raw in src.lines() {
+        let t = raw.trim()
+        if t == "# /// script" {
+            in_blk = true
+            continue
+        }
+        if in_blk {
+            if t == "# ///" { break }
+            if t.starts_with("# ") {
+                buf.push_str("${t[2..t.len()]}\n")
+            } else if t == "#" {
+                buf.push_str("\n")
+            }
+        }
+    }
+    if buf.len() == 0u64 { return deps }
+    let txt = buf.to_str() ?? ""
+    parse_project_deps(txt)
+}
+
+priv fn nb_runner_py_script() -> str {
+    """
+import contextlib, io, json, sys, traceback
+
+nb_path = sys.argv[1]
+out_path = sys.argv[2] if len(sys.argv) > 2 else ""
+
+with open(nb_path, "r", encoding="utf-8") as f:
+    nb = json.load(f)
+
+ns = {"__name__": "__main__"}
+ec = 0
+for idx, cell in enumerate(nb.get("cells", [])):
+    if cell.get("cell_type") != "code":
+        continue
+    src = cell.get("source", "")
+    if isinstance(src, list):
+        src = "".join(src)
+    if not src.strip():
+        continue
+    ec += 1
+    buf = io.StringIO()
+    try:
+        code = compile(src, f"<cell-{idx}>", "exec")
+        with contextlib.redirect_stdout(buf):
+            exec(code, ns)
+    except BaseException as exc:
+        sys.stdout.write(buf.getvalue())
+        sys.stderr.write(f"Cell [{idx}] failed: {exc}\\n")
+        traceback.print_exc()
+        sys.exit(1)
+    text = buf.getvalue()
+    if text:
+        sys.stdout.write(text)
+    cell["execution_count"] = ec
+    cell["outputs"] = [{"output_type": "stream", "name": "stdout", "text": text.splitlines(True)}] if text else []
+
+if out_path:
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(nb, f, indent=1)
+"""
+}
+
+/// Executes a `.ipynb` notebook headlessly inside `py_exe` with zero ZMQ / `ipykernel`.
+pub fn run_notebook_headless(
+    py_exe: str,
+    nb_path: str,
+    out_path: str,
+) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(py_exe)
+    cmd.args.push("-I")
+    cmd.args.push("-c")
+    cmd.args.push(nb_runner_py_script())
+    cmd.args.push(nb_path.clone())
+    cmd.args.push(out_path.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir run nb.ipynb failed: ${kind}")
+            return 1u8
+        }
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() { out_str(output.stdout) }
+            if !output.stderr.is_empty() { err_str(output.stderr) }
+            return 1u8
+        }
+    }
+    if !out.stdout.is_empty() { out_str(out.stdout) }
+    0u8
+}
+
+pub fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys, IrSandboxSys } {
+    let project = flag_val(args, "--project") ?? "."
+    let venv_dir = flag_val(args, "--venv") ?? std.path.join(project, ".venv")
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let out_nb = flag_val(args, "--out") ?? ""
+    let lazy = has_flag(args, "--lazy")
+    let use_sandbox = has_flag(args, "--sandbox")
+    let allow_net = has_flag(args, "--allow-net")
+
+    let target_idx: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--project" || a == "--venv" || a == "--cache-dir" || a == "--out" || a == "--allow-write" || a == "--find-links" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        target_idx = i
+        break
+    }
+    if target_idx == 0u64 {
+        err_str("usage: ir run [--lazy] [--sandbox] [--out OUT.ipynb] <TARGET> [ARGS...]")
+        return 2u8
+    }
+    let target = args[target_idx]
+    let py_exe = std.path.join(venv_dir, "bin/python")
+    if !(try std.sys.Fs.exists(py_exe)).unwrap_or(false) {
+        py_exe = resolve_python_exe(.None)
+    }
+
+    // Zero-ZMQ headless Jupyter notebook execution.
+    if target.ends_with(".ipynb") {
+        return run_notebook_headless(py_exe, target, out_nb)
+    }
+
+    // Detect PEP 723 `# /// script` inline metadata for standalone `.py` scripts.
+    if target.ends_with(".py") {
+        let src_o: Option<str> = try std.sys.Fs.read_text(target)
+        if src_o is .Some(src) {
+            let p723_deps = extract_pep723_deps(src)
+            if p723_deps.len() > 0u64 {
+                let key_b = std.bytes.Bytes.new()
+                for d in p723_deps {
+                    key_b.push_str(d)
+                    key_b.push_byte(10u8)
+                }
+                let s_hex = bytes32_to_hex(std.hash.blake3(key_b.view_of()))
+                let s_venv = std.path.join(cache_dir, "script-envs/${s_hex}")
+                let _ = create_venv_fast(s_venv, .None, cache_dir) catch {
+                    e => { err_str("ir run pep723 venv: ${e}"); return 1u8 }
+                }
+                if flag_val(args, "--find-links") is .Some(fl) {
+                    let whls = resolve_wheels_in_dir(fl, p723_deps.view_of())
+                    if whls.len() > 0u64 {
+                        let _ = install_wheels_cmd(InstallOptions {
+                            venv_dir: s_venv.clone()
+                            cache_dir
+                            mode: "auto"
+                            compile_bytecode: true
+                            checked_pyc: false
+                            verify_record: true
+                            opt_python: .None
+                            wheel_paths: whls
+                        }) catch {
+                            e => { err_str("ir run pep723 install: ${e}"); return 1u8 }
+                        }
+                    }
+                }
+                py_exe = std.path.join(s_venv, "bin/python")
+                venv_dir = s_venv
+            }
+        }
+    }
+
+    let cmd = if target.ends_with(".py") {
+        let c = std.sys.command(py_exe)
+        c.args.push(target.clone())
+        c
+    } else {
+        std.sys.command(target.clone())
+    }
+    let ai = target_idx + 1u64
+    while ai < args.len() {
+        cmd.args.push(args[ai].clone())
+        ai += 1u64
+    }
+    if lazy {
+        // Opt-in pure-Python lazy imports via `_ir_finder.py`.
+        let env_list: Vec<str> = ["IR_LAZY_IMPORTS=1"]
+        if std.sys.Env.var("PATH") is .Some(p) {
+            env_list.push("PATH=${p}")
+        }
+        cmd.env = .Some(env_list)
+    }
+    let _ = allow_net
+    let _ = use_sandbox
+
+    if use_sandbox {
+        let allow_w = flag_val(args, "--allow-write") ?? ""
+        return sandbox_exec_python(py_exe, target, allow_w, allow_net)
+    }
+
+    if use_sandbox {
+        let allow_w = flag_val(args, "--allow-write") ?? ""
+        return sandbox_exec_python(py_exe, target, allow_w, allow_net)
+    }
+
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir run failed: ${kind}")
+            return 1u8
+        }
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() { out_str(output.stdout) }
+            if !output.stderr.is_empty() { err_str(output.stderr) }
+            return 1u8
+        }
+    }
+    if !out.stdout.is_empty() { out_str(out.stdout) }
+    0u8
+}

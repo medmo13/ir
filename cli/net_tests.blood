@@ -1,0 +1,40 @@
+/// Transport unit tests: zero offline `dlopen` proof, PEP 691 JSON parser,
+/// SHA-256 hex decoder, and HTTP header lookup.
+namespace ir
+
+test "offline path never dlopens libcurl" {
+    let loaded = provide { IrNetSys } { net_is_loaded() }
+    assert !loaded
+    assert ir.core.can_use_range_delta(true, false, false)
+}
+
+test "parse_pep691_files extracts wheel urls, hashes, requires-python, and yanked" {
+    let doc = """
+{"meta":{"api-version":"1.1"},"name":"tiny","files":[
+  {"filename":"tiny-1.0.0-py3-none-any.whl","url":"https://files.example.org/tiny-1.0.0-py3-none-any.whl","hashes":{"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},"requires-python":">=3.10","yanked":false},
+  {"filename":"tiny-1.0.0.tar.gz","url":"https://files.example.org/tiny-1.0.0.tar.gz","hashes":{}},
+  {"filename":"tiny-0.9.0-py3-none-any.whl","url":"/rel/tiny-0.9.0-py3-none-any.whl","hashes":{},"yanked":true}
+]}
+"""
+    let files = parse_pep691_files(doc, "https://idx.example.org/simple")
+    assert files.len() == 2u64
+    assert files[0].filename == "tiny-1.0.0-py3-none-any.whl"
+    assert files[0].requires_python == ">=3.10"
+    assert !files[0].yanked
+    assert files[1].yanked
+    assert files[1].url.contains("/rel/tiny-0.9.0-py3-none-any.whl")
+
+    let d_o = parse_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert d_o is .Some(_)
+    if d_o is .Some(d) {
+        assert d[0] == 0xe3u8 && d[31] == 0x55u8
+    }
+    assert parse_sha256_hex("bad") is .None
+}
+
+test "header_value extracts ETag and Date case-insensitively" {
+    let hdrs = "HTTP/1.1 200 OK\r\nETag: \"abc123\"\r\nDate: Mon, 01 Jan 2026 00:00:05 GMT\r\n"
+    assert header_value(hdrs, "etag") == "\"abc123\""
+    assert header_value(hdrs, "date") == "Mon, 01 Jan 2026 00:00:05 GMT"
+    assert header_value(hdrs, "missing") == ""
+}

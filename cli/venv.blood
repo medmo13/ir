@@ -1,0 +1,176 @@
+/// Sub-millisecond `ir venv` with cached Python interpreter probing.
+namespace ir
+
+pub struct PythonInfo {
+    pub exe: str
+    pub real_exe: str
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub abiflags: str
+    pub magic_u32: u32
+    pub cache_tag: str
+    pub free_threaded: bool
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("IR_CACHE_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) {
+        if !x.is_empty() { return std.path.join(x, "ir") }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return std.path.join(h, ".cache/ir") }
+    }
+    "/tmp/ir-cache"
+}
+
+priv fn python_probe_script() -> str {
+    "import sys,sysconfig,importlib.util as u,os; print(sys.executable); print(os.path.realpath(sys.executable)); print(sys.version_info[0]); print(sys.version_info[1]); print(sys.version_info[2]); print(sysconfig.get_config_var('abiflags') or ''); print(int.from_bytes(u.MAGIC_NUMBER,'little')); print(sys.implementation.cache_tag); print(0 if getattr(sys,'_is_gil_enabled',lambda:True)() else 1)"
+}
+
+priv fn encode_python_info(info: PythonInfo) -> str {
+    let ft = if info.free_threaded { "1" } else { "0" }
+    "${info.exe}\n${info.real_exe}\n${info.major}\n${info.minor}\n${info.patch}\n${info.abiflags}\n${info.magic_u32}\n${info.cache_tag}\n${ft}\n"
+}
+
+priv fn decode_python_info(txt: str) -> Option<PythonInfo> {
+    let lines = txt.lines()
+    if lines.len() < 9u64 { return .None }
+    let maj: Option<u64> = try std.num.parse_u64(lines[2].trim())
+    let min: Option<u64> = try std.num.parse_u64(lines[3].trim())
+    let pat: Option<u64> = try std.num.parse_u64(lines[4].trim())
+    let mag: Option<u64> = try std.num.parse_u64(lines[6].trim())
+    if maj is .Some(m0) && min is .Some(m1) && pat is .Some(m2) && mag is .Some(mk) {
+        let ft = lines[8].trim() == "1"
+        return .Some(PythonInfo {
+            exe: lines[0].trim()
+            real_exe: lines[1].trim()
+            major: m0
+            minor: m1
+            patch: m2
+            abiflags: lines[5].trim()
+            magic_u32: mk.to_u32()
+            cache_tag: lines[7].trim()
+            free_threaded: ft
+        })
+    }
+    .None
+}
+
+pub fn resolve_python_exe(opt_py: Option<str>) -> str needs { std.sys.Fs } {
+    if opt_py is .Some(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    let usr_py = "/usr/bin/python3"
+    let ex = (try std.sys.Fs.exists(usr_py)).unwrap_or(false)
+    if ex { return usr_py }
+    "python3"
+}
+
+/// Probes and caches interpreter metadata keyed by `(exe_path, dev, inode, len, mtime_ns)`.
+/// Warm calls perform zero Python subprocess spawns.
+pub fn probe_python_cached(opt_py: Option<str>, cache_dir: str) -> PythonInfo needs { std.sys.Fs, std.sys.Process } fails { CasError } {
+    let exe = resolve_python_exe(opt_py)
+    let st_o: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe))
+    let key_buf = std.bytes.Bytes.new()
+    key_buf.push_str(exe)
+    if st_o is .Some(st) {
+        key_buf.push_u64_le(st.dev)
+        key_buf.push_u64_le(st.inode)
+        key_buf.push_u64_le(st.len)
+        key_buf.push_i64(st.modified.ns)
+    }
+    let k_hex = bytes32_to_hex(std.hash.blake3(key_buf.view_of()))
+    let cache_path = std.path.join(cache_dir, "interpreters/${k_hex}.txt")
+
+    let cached_o: Option<str> = try std.sys.Fs.read_text(cache_path)
+    if cached_o is .Some(txt) {
+        if decode_python_info(txt) is .Some(info) {
+            return info
+        }
+    }
+
+    let cmd = std.sys.command(exe)
+    cmd.args.push("-I")
+    cmd.args.push("-S")
+    cmd.args.push("-c")
+    cmd.args.push(python_probe_script())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "python probe io error: ${kind}" }
+        std.sys.Nonzero { output } => fail CasError.Io { msg: "python probe failed: ${output.stderr}" }
+    }
+    let .Some(info) = decode_python_info(out.stdout) else {
+        fail CasError.Io { msg: "unexpected python probe output" }
+    }
+    let _ = try ensure_parent_dir(cache_path)
+    let _ = try std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(encode_python_info(info)).view_of())
+    info
+}
+
+pub fn venv_site_packages(venv_dir: str, info: PythonInfo) -> str {
+    std.path.join(venv_dir, "lib/python${info.major}.${info.minor}${info.abiflags}/site-packages")
+}
+
+/// Creates a standard PEP 405 virtual environment in ~6 syscalls without spawning `python -m venv`.
+pub fn create_venv_fast(
+    venv_dir: str,
+    opt_py: Option<str>,
+    cache_dir: str,
+) -> PythonInfo needs { std.sys.Fs, std.sys.Process } fails { CasError } {
+    let info = probe_python_cached(opt_py, cache_dir)?
+    let bin_dir = std.path.join(venv_dir, "bin")
+    let sp_dir = venv_site_packages(venv_dir, info)
+    let ir_gens = std.path.join(venv_dir, ".ir/generations")
+    let trash_dir = std.path.join(venv_dir, ".ir-trash")
+
+    std.sys.Fs.make_dir_all(bin_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir bin failed: ${kind}" }
+    }
+    std.sys.Fs.make_dir_all(sp_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir site-packages failed: ${kind}" }
+    }
+    std.sys.Fs.make_dir_all(ir_gens) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir .ir/generations failed: ${kind}" }
+    }
+    std.sys.Fs.make_dir_all(trash_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir .ir-trash failed: ${kind}" }
+    }
+
+    let py_link = std.path.join(bin_dir, "python")
+    let py3_link = std.path.join(bin_dir, "python3")
+    let pyxy_link = std.path.join(bin_dir, "python${info.major}.${info.minor}")
+
+    let _ = try std.sys.Fs.remove(py_link)
+    let _ = try std.sys.Fs.remove(py3_link)
+    let _ = try std.sys.Fs.remove(pyxy_link)
+    std.sys.Fs.symlink(info.real_exe, py_link) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "symlink bin/python failed: ${kind}" }
+    }
+    std.sys.Fs.symlink("python", py3_link) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "symlink bin/python3 failed: ${kind}" }
+    }
+    std.sys.Fs.symlink("python", pyxy_link) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "symlink bin/pythonX.Y failed: ${kind}" }
+    }
+
+    let home = std.path.parent(info.real_exe) catch {
+        NotFound => "/usr/bin"
+    }
+    let cfg_txt = "home = ${home}\ninclude-system-site-packages = false\nversion = ${info.major}.${info.minor}.${info.patch}\nexecutable = ${info.real_exe}\n"
+    let cfg_path = std.path.join(venv_dir, "pyvenv.cfg")
+    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(cfg_txt).view_of()) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyvenv.cfg failed: ${kind}" }
+    }
+
+    let abs_venv = std.sys.Fs.resolve(venv_dir) catch {
+        std.sys.IoError { .. } => venv_dir.clone()
+    }
+    let act_txt = "export VIRTUAL_ENV=\"${abs_venv}\"\nexport PATH=\"$$VIRTUAL_ENV/bin:$$PATH\"\nunset PYTHONHOME\n"
+    let act_path = std.path.join(bin_dir, "activate")
+    std.sys.Fs.write_atomic(act_path, std.bytes.of_str(act_txt).view_of()) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write activate failed: ${kind}" }
+    }
+    info
+}

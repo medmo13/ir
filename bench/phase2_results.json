@@ -1,0 +1,151 @@
+{
+  "versions": {
+    "ir": "ir 0.0.11 (Blood 0.0.22)",
+    "uv": "uv 0.11.19 (x86_64-unknown-linux-gnu)",
+    "python": "3.14.4"
+  },
+  "binary_bytes": {
+    "ir": 1645880,
+    "uv": 60184464
+  },
+  "corpus": {
+    "wheels": 29,
+    "py_files": 966,
+    "unpacked_bytes": 319009
+  },
+  "compat_irpack_hybrid": "PASS",
+  "strace_warm_ir_install": {
+    "available": true,
+    "copy_file_range_calls": 0,
+    "link_calls": 2079,
+    "execve_calls": 1
+  },
+  "venv": {
+    "python_m_venv": {
+      "label": "python3 -m venv",
+      "median_ms": 35.528,
+      "q1_ms": 35.243,
+      "q3_ms": 36.997,
+      "runs": 5
+    },
+    "uv_venv": {
+      "label": "uv venv",
+      "median_ms": 17.401,
+      "q1_ms": 15.099,
+      "q3_ms": 19.471,
+      "runs": 9
+    },
+    "ir_venv": {
+      "label": "ir venv",
+      "median_ms": 2.556,
+      "q1_ms": 2.371,
+      "q3_ms": 2.804,
+      "runs": 9
+    }
+  },
+  "install_29w_966py": {
+    "pip": {
+      "available": true,
+      "median_ms": 416.822
+    },
+    "uv_no_pyc": {
+      "label": "uv (no .pyc)",
+      "median_ms": 44.332,
+      "q1_ms": 41.363,
+      "q3_ms": 47.478,
+      "runs": 9
+    },
+    "ir_hardlink_no_pyc": {
+      "label": "ir hardlink (no .pyc)",
+      "median_ms": 17.029,
+      "q1_ms": 16.587,
+      "q3_ms": 19.247,
+      "runs": 9
+    },
+    "uv_with_pyc": {
+      "label": "uv (--compile-bytecode)",
+      "median_ms": 127.519,
+      "q1_ms": 120.246,
+      "q3_ms": 153.284,
+      "runs": 7
+    },
+    "ir_hardlink_with_pyc": {
+      "label": "ir hardlink (--compile-bytecode)",
+      "median_ms": 23.314,
+      "q1_ms": 22.546,
+      "q3_ms": 24.425,
+      "runs": 9
+    },
+    "ir_irpack_merged": {
+      "label": "ir irpack-merged",
+      "median_ms": 6.216,
+      "q1_ms": 5.04,
+      "q3_ms": 8.407,
+      "runs": 9
+    }
+  },
+  "cold_import_966mods": {
+    "std_venv": {
+      "label": "Standard .venv (966 .pyc)",
+      "median_ms": 50.483,
+      "syscalls": {
+        "openat": 1023,
+        "newfstatat": 3223,
+        "statx": 0,
+        "mmap": 39,
+        "total_syscalls": 0
+      }
+    },
+    "irpack_merged": {
+      "label": "IRPACK01 mmap (966 mods)",
+      "median_ms": 37.4,
+      "syscalls": {
+        "openat": 37,
+        "newfstatat": 83,
+        "statx": 0,
+        "mmap": 44,
+        "total_syscalls": 0
+      }
+    }
+  },
+  "patch_dedup_10w": {
+    "ir_v1_stats": {
+      "ok": true,
+      "mode": "hardlink",
+      "wheels": 10,
+      "manifest_hits": 0,
+      "files": 340,
+      "new_blobs": 322,
+      "py_files": 300,
+      "disk_linked": 640,
+      "pyc_hits": 0,
+      "pyc_compiled": 300,
+      "pyc_spawns": 1,
+      "irpack_cache_hit": false,
+      "irpack_bytes": 0,
+      "scripts": 0,
+      "elapsed_us": 73048
+    },
+    "ir_v2_stats": {
+      "ok": true,
+      "mode": "hardlink",
+      "wheels": 10,
+      "manifest_hits": 0,
+      "files": 340,
+      "new_blobs": 21,
+      "py_files": 300,
+      "disk_linked": 640,
+      "pyc_hits": 290,
+      "pyc_compiled": 10,
+      "pyc_spawns": 1,
+      "irpack_cache_hit": false,
+      "irpack_bytes": 0,
+      "scripts": 0,
+      "elapsed_us": 35589
+    },
+    "ir_blobs_v1_bytes": 1293064,
+    "ir_blobs_v1_plus_v2_bytes": 1317818,
+    "uv_cache_v1_plus_v2_bytes": 2592573,
+    "ir_delta_bytes": 24754
+  }
+}

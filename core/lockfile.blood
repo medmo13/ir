@@ -1,0 +1,405 @@
+/// Dual-compatible `uv.lock` TOML 1.0 parser/emitter (`pkg/toml` `Spec.V1_0`)
+/// and `.ir/lock.bin` (`"IRLK"` v1) zero-copy mmap proof-carrying sidecar with
+/// zero-allocation `O(R + E)` witness verification.
+/// Pure Blood (`caps: []`, zero FFI, zero `unsafe`).
+namespace ir.core
+
+pub const IRLK_HDR_SIZE: u64 = 64u64
+pub const IRLK_DIR_SIZE: u64 = 64u64
+pub const IRLK_PKG_ROW_SIZE: u64 = 48u64
+pub const IRLK_EDGE_ROW_SIZE: u64 = 20u64
+pub const IRLK_MARKER_ROW_SIZE: u64 = 56u64
+pub const IRLK_FOOTER_SIZE: u64 = 32u64
+pub const IRLK_VERSION: u32 = 1u32
+pub const EXCL_NONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Eq, Show)
+pub enum LockError {
+    BadMagic
+    BadVersion(u32)
+    Truncated
+    BoundsOutOfRange
+    ChecksumMismatch
+    UnsatisfiedEdge(u32)
+    TomlParse(str)
+    InvalidSchema(str)
+}
+
+pub struct LockDep {
+    pub name: str
+    pub norm_name: str
+    pub extra: str
+    pub marker: str
+}
+
+pub struct LockPackage {
+    pub name: str
+    pub norm_name: str
+    pub version_raw: str
+    pub version_packed: u64
+    pub source_registry: str
+    pub sdist_hash: str
+    pub deps: Vec<LockDep>
+}
+
+pub struct LockGraph {
+    pub version: u32
+    pub requires_python: str
+    pub packages: Vec<LockPackage>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LockSummary {
+    pub pkg_count: u32
+    pub edge_count: u32
+    pub root_req_count: u32
+    pub marker_count: u32
+    pub pyproject_match: bool
+    pub checksum_ok: bool
+}
+
+/// Parses a `uv.lock` TOML 1.0 document into a typed `LockGraph` using `toml.parse_bytes`.
+pub fn parse_uv_lock_bytes(bytes: [u8]) -> LockGraph fails { LockError } {
+    let doc = toml.parse_bytes(bytes) catch {
+        toml.Error { msg, .. } => { fail LockError.TomlParse(msg) }
+    }
+    let ver = doc.get_int("version").unwrap_or(1i64).to_u32()
+    let req_py = doc.get_str("requires-python") ?? ""
+    let pkgs: Vec<LockPackage> = []
+    if doc.get_array("package") is .Some(arr) {
+        for item in arr {
+            let name = item.get_str("name") ?? ""
+            if name.is_empty() { continue }
+            let norm = (try normalize_name(name)).unwrap_or(name.clone())
+            let vraw = item.get_str("version") ?? "0.0.0"
+            let vpack = parse_packed_fast(vraw).unwrap_or(0u64)
+            let reg = match item.get_table("source") {
+                .Some(src) => src.get_str("registry") ?? ""
+                .None => ""
+            }
+            let sdist_h = match item.get_table("sdist") {
+                .Some(sd) => sd.get_str("hash") ?? ""
+                .None => ""
+            }
+            let deps: Vec<LockDep> = []
+            if item.get_array("dependencies") is .Some(darr) {
+                for di in darr {
+                    let dname = di.get_str("name") ?? ""
+                    if dname.is_empty() { continue }
+                    let dnorm = (try normalize_name(dname)).unwrap_or(dname.clone())
+                    let dextra = di.get_str("extra") ?? ""
+                    let dmark = di.get_str("marker") ?? ""
+                    deps.push(LockDep {
+                        name: dname
+                        norm_name: dnorm
+                        extra: dextra
+                        marker: dmark
+                    })
+                }
+            }
+            pkgs.push(LockPackage {
+                name
+                norm_name: norm
+                version_raw: vraw
+                version_packed: vpack
+                source_registry: reg
+                sdist_hash: sdist_h
+                deps
+            })
+        }
+    }
+    LockGraph {
+        version: ver
+        requires_python: req_py
+        packages: pkgs
+    }
+}
+
+/// Emits canonical TOML 1.0 `uv.lock` text from a `LockGraph`.
+pub fn emit_uv_lock_toml(g: LockGraph) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(g.packages.len() * 256 + 128)
+    out.push_str("version = ")
+    out.push_u64(g.version.to_u64())
+    out.push_byte('\n')
+    if !g.requires_python.is_empty() {
+        out.push_str("requires-python = \"")
+        out.push_str(g.requires_python)
+        out.push_str("\"\n")
+    }
+    for p in g.packages {
+        out.push_str("\n[[package]]\nname = \"")
+        out.push_str(p.name)
+        out.push_str("\"\nversion = \"")
+        out.push_str(p.version_raw)
+        out.push_str("\"\n")
+        if !p.source_registry.is_empty() {
+            out.push_str("source = { registry = \"")
+            out.push_str(p.source_registry)
+            out.push_str("\" }\n")
+        }
+        if p.deps.len() > 0 {
+            out.push_str("dependencies = [\n")
+            for d in p.deps {
+                out.push_str("    { name = \"")
+                out.push_str(d.name)
+                out.push_byte('"')
+                if !d.extra.is_empty() {
+                    out.push_str(", extra = \"")
+                    out.push_str(d.extra)
+                    out.push_byte('"')
+                }
+                if !d.marker.is_empty() {
+                    out.push_str(", marker = \"")
+                    out.push_str(d.marker)
+                    out.push_byte('"')
+                }
+                out.push_str(" },\n")
+            }
+            out.push_str("]\n")
+        }
+    }
+    out
+}
+
+/// Builds a compact `.ir/lock.bin` (`"IRLK"` v1) binary sidecar from a `LockGraph`
+/// and the BLAKE3 digest of the project's `pyproject.toml`.
+pub fn encode_lock_bin(g: LockGraph, pyproject_blake3: [u8; 32], exclude_newer_ts: u64) -> std.bytes.Bytes {
+    // Map normalized package name -> dense PkgId (u32) using hash-DoS-safe SecureMap
+    let name_to_id: std.SecureMap<str, u32> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x49u8, 0x52u8, 0x31u8, 0x31u8, 0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8, 0x22u8, 0xa8u8, 0xa9u8, 0x1fu8]))
+    for i in 0..g.packages.len() {
+        name_to_id.insert(g.packages[i].norm_name.clone(), i.to_u32())
+    }
+
+    // Intern markers
+    let marena = new_marker_arena()
+    let markers: Vec<MarkerExpr> = [marker_true()]
+    let marker_str_id: std.SecureMap<str, u16> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x49u8, 0x52u8, 0x32u8, 0x32u8, 0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8, 0x22u8, 0xa8u8, 0xa9u8, 0x1fu8]))
+    marker_str_id.insert("", 0u16)
+
+    let edge_src: Vec<u32> = []
+    let edge_dst: Vec<u32> = []
+    let edge_mrk: Vec<u16> = []
+    let first_edges: Vec<u32> = Vec.with_capacity(g.packages.len())
+    let edge_counts: Vec<u16> = Vec.with_capacity(g.packages.len())
+
+    for i in 0..g.packages.len() {
+        first_edges.push(edge_src.len().to_u32())
+        let cnt: u16 = 0u16
+        for d in g.packages[i].deps {
+            if name_to_id.get_cloned_str(d.norm_name) is .Some(dst_id) {
+                let mid: u16 = if d.marker.is_empty() {
+                    0u16
+                } else if marker_str_id.get_cloned_str(d.marker) is .Some(existing) {
+                    existing
+                } else {
+                    let parsed = parse_marker(mut marena, d.marker)
+                    let nm = markers.len().to_u16()
+                    markers.push(parsed)
+                    marker_str_id.insert(d.marker.clone(), nm)
+                    nm
+                }
+                edge_src.push(i.to_u32())
+                edge_dst.push(dst_id)
+                edge_mrk.push(mid)
+                cnt = cnt + 1u16
+            }
+        }
+        edge_counts.push(cnt)
+    }
+
+    let v_count = g.packages.len()
+    let e_count = edge_src.len()
+    let m_count = markers.len()
+
+    // Section offsets
+    let pkg_off = IRLK_HDR_SIZE + IRLK_DIR_SIZE
+    let pkg_len = v_count * IRLK_PKG_ROW_SIZE
+    let edge_off = pkg_off + pkg_len
+    let edge_len = e_count * IRLK_EDGE_ROW_SIZE
+    let mrk_off = edge_off + edge_len
+    let mrk_len = m_count * IRLK_MARKER_ROW_SIZE
+    let pool_off = mrk_off + mrk_len
+
+    // Build string/hash pool (package names + hashes)
+    let pool = std.bytes.Bytes.with_capacity(v_count * 40 + 16)
+    let name_offs: Vec<u32> = Vec.with_capacity(v_count)
+    let name_lens: Vec<u16> = Vec.with_capacity(v_count)
+    for p in g.packages {
+        name_offs.push(pool.len().to_u32())
+        name_lens.push(p.norm_name.len().to_u16())
+        pool.push_str(p.norm_name)
+    }
+    let pool_len = pool.len()
+    let total_before_footer = pool_off + pool_len
+    let out = std.bytes.Bytes.with_capacity(total_before_footer + IRLK_FOOTER_SIZE)
+
+    // [Header — 64 B]
+    out.push_str("IRLK")
+    out.push_u32_le(IRLK_VERSION)
+    out.push_u32_le(if exclude_newer_ts > 0u64 { 2u32 } else { 0u32 })
+    out.push_u32_le(v_count.to_u32())
+    out.push_u32_le(e_count.to_u32())
+    out.push_u32_le(0u32) // root_req_count populated by resolver
+    out.push_u64_le(exclude_newer_ts)
+    out.push_bytes(pyproject_blake3)
+
+    // [Section Directory — 64 B]
+    out.push_u64_le(pkg_off)
+    out.push_u64_le(pkg_len)
+    out.push_u64_le(edge_off)
+    out.push_u64_le(edge_len)
+    out.push_u64_le(mrk_off)
+    out.push_u64_le(mrk_len)
+    out.push_u64_le(pool_off)
+    out.push_u64_le(pool_len)
+
+    // [Section 0: Locked Packages — V x 48 B exact]
+    for i in 0..g.packages.len() {
+        let p = g.packages[i]
+        out.push_u64_le(norm_hash64(p.norm_name))       // 8
+        out.push_u32_le(name_offs[i])                   // 4
+        out.push_u16_le(name_lens[i])                   // 2
+        out.push_u16_le(0u16)                           // 2 (flags)
+        out.push_u64_le(p.version_packed)               // 8
+        out.push_u32_le(0u32)                           // 4 (locked_ver_idx)
+        out.push_u32_le(0u32)                           // 4 (upload_ts)
+        out.push_u32_le(0u32)                           // 4 (wheel_sha256_off)
+        out.push_u32_le(first_edges[i])                 // 4
+        out.push_u16_le(edge_counts[i])                 // 2
+        out.push_u16_le(0u16)                           // 2 (reserved)
+        out.push_byte(0u8)                              // 1 (tier)
+        out.push_byte(0u8)                              // 1 (pad[0])
+        out.push_byte(0u8)                              // 1 (pad[1])
+        out.push_byte(0u8)                              // 1 (pad[2])
+    }
+
+    // [Section 1: CSR Edge Witnesses — E x 20 B exact]
+    for i in 0..edge_src.len() {
+        out.push_u32_le(edge_src[i])                    // 4
+        out.push_u32_le(edge_dst[i])                    // 4
+        out.push_u16_le(edge_mrk[i])                    // 2
+        out.push_u16_le(0u16)                           // 2 (flags: inline [lo, hi))
+        out.push_u16_le(0u16)                           // 2 (allowed_lo_idx)
+        out.push_u16_le(0xFFFFu16)                      // 2 (allowed_hi_idx: inclusive-open)
+        out.push_u32_le(EXCL_NONE)                      // 4 (excl_off)
+    }
+
+    // [Section 2: Interned MarkerTable — M x 56 B exact]
+    for m in markers {
+        out.push_u64_le(m.core[0])                      // 8
+        out.push_u64_le(m.core[1])                      // 8
+        out.push_u64_le(m.core[2])                      // 8
+        out.push_u64_le(m.core[3])                      // 8
+        out.push_u64_le(m.accel)                        // 8
+        out.push_u32_le(m.residue)                      // 4
+        out.push_u32_le(m.extra_id)                     // 4
+        out.push_u16_le(m.impl_mask)                    // 2
+        out.push_u16_le(m.flags)                        // 2
+        out.push_u32_le(m.reserved)                     // 4
+    }
+
+    // [Section 3: Pool]
+    out.push_bytes(pool.view_of())
+
+    // [Footer — 32 B BLAKE3 (local cache integrity only; external security uses audited SHA-256)]
+    let digest = std.hash.blake3(out.view_of())
+    out.push_bytes(digest)
+    out
+}
+
+priv fn digests_eq32(a: [u8], b: [u8; 32]) -> bool {
+    if a.len != 32u64 { return false }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation `O(R + E)` proof-carrying verifier for `.ir/lock.bin` bytes.
+/// Verifies magic, version, section bounds, optional BLAKE3 footer, `pyproject_blake3`
+/// equality, and every CSR witness edge in sequence directly over the mmap'd slice.
+pub fn verify_lock_bin_bytes(
+    data: [u8],
+    pyproject_blake3: [u8; 32],
+    verify_checksum: bool
+) -> LockSummary fails { LockError } {
+    if data.len < IRLK_HDR_SIZE + IRLK_DIR_SIZE + IRLK_FOOTER_SIZE {
+        fail LockError.Truncated
+    }
+    if data[0] != 'I' || data[1] != 'R' || data[2] != 'L' || data[3] != 'K' {
+        fail LockError.BadMagic
+    }
+    let ver = std.bytes.load_u32_le(data, 4u64)
+    if ver != IRLK_VERSION {
+        fail LockError.BadVersion(ver)
+    }
+    let v_count = std.bytes.load_u32_le(data, 12u64)
+    let e_count = std.bytes.load_u32_le(data, 16u64)
+    let r_count = std.bytes.load_u32_le(data, 20u64)
+    let py_match = digests_eq32(data[32u64..64u64], pyproject_blake3)
+
+    let pkg_off = std.bytes.load_u64_le(data, 64u64)
+    let pkg_len = std.bytes.load_u64_le(data, 72u64)
+    let edge_off = std.bytes.load_u64_le(data, 80u64)
+    let edge_len = std.bytes.load_u64_le(data, 88u64)
+    let mrk_off = std.bytes.load_u64_le(data, 96u64)
+    let mrk_len = std.bytes.load_u64_le(data, 104u64)
+    let pool_off = std.bytes.load_u64_le(data, 112u64)
+    let pool_len = std.bytes.load_u64_le(data, 120u64)
+
+    let payload_end = data.len - IRLK_FOOTER_SIZE
+    if pkg_off + pkg_len > payload_end
+        || edge_off + edge_len > payload_end
+        || mrk_off + mrk_len > payload_end
+        || pool_off + pool_len > payload_end {
+        fail LockError.BoundsOutOfRange
+    }
+    if pkg_len != v_count.to_u64() * IRLK_PKG_ROW_SIZE
+        || edge_len != e_count.to_u64() * IRLK_EDGE_ROW_SIZE
+        || (mrk_len % IRLK_MARKER_ROW_SIZE) != 0u64 {
+        fail LockError.BoundsOutOfRange
+    }
+    let m_count = (mrk_len / IRLK_MARKER_ROW_SIZE).to_u32()
+
+    if verify_checksum {
+        let got = std.hash.blake3(data[0u64..payload_end])
+        if !digests_eq32(data[payload_end..data.len], got) {
+            fail LockError.ChecksumMismatch
+        }
+    }
+
+    // Sequential O(E) CSR witness scan (zero heap allocs, cache-line friendly)
+    let ei: u64 = 0u64
+    while ei < e_count.to_u64() {
+        let ebase = edge_off + ei * IRLK_EDGE_ROW_SIZE
+        let src_pkg = std.bytes.load_u32_le(data, ebase)
+        let dst_pkg = std.bytes.load_u32_le(data, ebase + 4u64)
+        let mrk_id = std.bytes.load_u16_le(data, ebase + 8u64).to_u32()
+        let eflags = std.bytes.load_u16_le(data, ebase + 10u64)
+        let lo_idx = std.bytes.load_u16_le(data, ebase + 12u64).to_u32()
+        let hi_idx = std.bytes.load_u16_le(data, ebase + 14u64).to_u32()
+        if src_pkg >= v_count || dst_pkg >= v_count || mrk_id >= m_count {
+            fail LockError.UnsatisfiedEdge(ei.to_u32())
+        }
+        // Check locked_ver_idx lies in [lo_idx, hi_idx) when inline range active
+        if (eflags & 1u16) == 0u16 {
+            let dbase = pkg_off + dst_pkg.to_u64() * IRLK_PKG_ROW_SIZE
+            let locked_idx = std.bytes.load_u32_le(data, dbase + 24u64)
+            if locked_idx < lo_idx || locked_idx >= hi_idx {
+                fail LockError.UnsatisfiedEdge(ei.to_u32())
+            }
+        }
+        ei += 1u64
+    }
+
+    LockSummary {
+        pkg_count: v_count
+        edge_count: e_count
+        root_req_count: r_count
+        marker_count: m_count
+        pyproject_match: py_match
+        checksum_ok: verify_checksum
+    }
+}

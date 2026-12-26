@@ -1,0 +1,5 @@
+Package {
+    name: "bitmap"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,14 @@
+.blood/
+target/
+/ir
+/irx
+*.o
+*.so
+*.dylib
+*.dll
+*.tmp
+__pycache__/
+*.py[cod]
+.venv/
+.ir/
+bench/results/*.tmp

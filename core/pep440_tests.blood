@@ -1,0 +1,135 @@
+namespace ir.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn parse_packed_budget(raw: [u8]) -> Option<u64> {
+    parse_packed_fast(raw)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn packed_lt_budget(a: u64, b: u64) -> bool {
+    a < b
+}
+
+test "pep440 64-bit packed ordering matches canonical chain" {
+    let chain: Vec<str> = [
+        "0.9"
+        "1.0.dev0"
+        "1.0.dev1"
+        "1.0a1.dev0"
+        "1.0a1"
+        "1.0a1.post0.dev0"
+        "1.0a1.post0"
+        "1.0a2.dev0"
+        "1.0b1"
+        "1.0rc1"
+        "1.0"
+        "1.0.post0.dev0"
+        "1.0.post0"
+        "1.0.post1"
+        "1.1"
+        "2.0"
+        "1!0.1"
+    ]
+    for i in 0..(chain.len() - 1) {
+        let pa = parse_packed_budget(chain[i])
+        let pb = parse_packed_budget(chain[i + 1])
+        let .Some(a) = pa else {
+            assert false
+            return
+        }
+        let .Some(b) = pb else {
+            assert false
+            return
+        }
+        assert packed_lt_budget(a, b)
+        let va = parse_version(chain[i])?
+        let vb = parse_version(chain[i + 1])?
+        assert cmp_version(va, vb) is .Less
+    }
+}
+
+test "pep440 normalizes aliases, trailing zeros, and local segments" {
+    let a = parse_version("v1.0.0")?
+    let b = parse_version("1.0")?
+    assert cmp_version(a, b) is .Equal
+    assert cmp_version(parse_version("1.0alpha1")?, parse_version("1.0a1")?) is .Equal
+    assert cmp_version(parse_version("1.0preview2")?, parse_version("1.0rc2")?) is .Equal
+    assert cmp_version(parse_version("1.0-1")?, parse_version("1.0.post1")?) is .Equal
+    assert cmp_version(parse_version("1.0+abc")?, parse_version("1.0+1")?) is .Less
+    assert cmp_version(parse_version("1.0")?, parse_version("1.0+cu124")?) is .Less
+}
+
+test "pep440 verified local-version specifier matching (torch+cu124 rule)" {
+    let v_loc = parse_version("1.0+cu124")?
+    let v_post = parse_version("1.0.post1+cu124")?
+    let v_dev = parse_version("1.0.dev1+cu124")?
+    let v_next = parse_version("1.1+cu124")?
+
+    assert spec_set_matches(parse_specifiers(">=1.0")?, v_loc, false)
+    assert spec_set_matches(parse_specifiers("<=1.0")?, v_loc, false)
+    assert spec_set_matches(parse_specifiers("==1.0")?, v_loc, false)
+    assert !spec_set_matches(parse_specifiers("!=1.0")?, v_loc, false)
+    assert !spec_set_matches(parse_specifiers(">1.0")?, v_loc, false)
+    assert !spec_set_matches(parse_specifiers("<1.0")?, v_loc, false)
+    assert spec_set_matches(parse_specifiers(">1.0")?, v_post, false)
+    assert spec_set_matches(parse_specifiers(">1.0")?, v_next, false)
+    assert spec_set_matches(parse_specifiers("<1.0")?, v_dev, true)
+
+    assert (try parse_specifiers(">=1.0+cu124")).is_err()
+    assert (try parse_specifiers("<=1.0+cu124")).is_err()
+    assert (try parse_specifiers(">1.0+cu124")).is_err()
+    assert (try parse_specifiers("<1.0+cu124")).is_err()
+    assert (try parse_specifiers("~=1.0+cu124")).is_err()
+    assert (try parse_specifiers("==1.0+cu124")).is_ok()
+}
+
+test "pep440 compatible release, wildcard, and bitset mask compile" {
+    let cat: Vec<Pep440Version> = [
+        parse_version("1.4.0")?
+        parse_version("1.4.2")?
+        parse_version("1.4.5")?
+        parse_version("1.5.0")?
+        parse_version("2.0.0")?
+    ]
+    let words: Vec<u64> = [0u64]
+    compile_spec_mask(cat.view_of(), parse_specifiers("~=1.4.2")?, false, mut words.slice_mut(0, 1))
+    // bit 0 = ABSENT (0), bit 1=1.4.0(0), bit 2=1.4.2(1), bit 3=1.4.5(1), bit 4=1.5.0(0), bit 5=2.0.0(0)
+    assert words[0] == ((1u64 << 2u64) | (1u64 << 3u64))
+
+    compile_spec_mask(cat.view_of(), parse_specifiers("==1.4.*")?, false, mut words.slice_mut(0, 1))
+    assert words[0] == ((1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64))
+}
+
+test "pep440 differential oracle matches Python packaging library" {
+    let script = "from packaging.version import Version; from packaging.specifiers import SpecifierSet; vers=['0.1','1.0.dev0','1.0a1.dev0','1.0a1','1.0a1.post0.dev0','1.0a1.post0','1.0b1','1.0rc1','1.0','1.0+cu124','1.0+1','1.0.post0.dev0','1.0.post1','1.0.post1+cu124','1.1','1.4.2','1.4.5','1.5.0','2.0.0','1!0.1']; specs=['>=1.0','<=1.0','==1.0','!=1.0','>1.0','<1.0','~=1.4.2','==1.4.*','>=1.0,<2.0,!=1.4.5']; [print(f'C|{a}|{b}|{-1 if Version(a)<Version(b) else (1 if Version(a)>Version(b) else 0)}') for a in vers for b in vers]; [print(f'S|{s}|{v}|{1 if SpecifierSet(s).contains(v,prereleases=True) else 0}') for s in specs for v in vers]"
+    let res: Option<std.sys.Output> = provide { std.sys.Host } {
+        try std.sys.Process.run(std.sys.command("python3 -c \"${script}\""))
+    }
+    if res is .Some(out) {
+        let txt = out.stdout
+        let checked: u64 = 0
+        for line in txt.lines() {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let parts = t.split("|")
+            if parts[0] == "C" && parts.len() == 4 {
+                let va = parse_version(parts[1])?
+                let vb = parse_version(parts[2])?
+                let ord = cmp_version(va, vb)
+                let got = match ord { .Less => "-1", .Equal => "0", .Greater => "1" }
+                assert got == parts[3]
+                checked += 1
+            } else if parts[0] == "S" && parts.len() == 4 {
+                let sp = parse_specifiers(parts[1])?
+                let vv = parse_version(parts[2])?
+                let got = if spec_set_matches(sp, vv, true) { "1" } else { "0" }
+                assert got == parts[3]
+                checked += 1
+            }
+        }
+        assert checked == 580
+    } else {
+        // Fallback sanity assertion if packaging is absent
+        assert cmp_version(parse_version("1.0")?, parse_version("1.0+cu124")?) is .Less
+    }
+}

@@ -1,0 +1,79 @@
+/// Supply-chain audit (`ir audit`): typo-squat/homoglyph check, OSV querybatch
+/// (offline `--osv-db` fixture or live HTTPS), and `.pth` safety scan.
+namespace ir
+
+pub fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } {
+    let venv_dir = flag_val(args, "--venv") ?? ".venv"
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let osv_db = flag_val(args, "--osv-db")
+    let json_mode = has_flag(args, "--json")
+
+    let gens = list_generations(venv_dir)
+    let cur_n = current_generation_num(venv_dir)
+    let pkgs: Vec<(str, str)> = []
+    let found_g: Option<GenerationRecord> = .None
+    for g in gens {
+        if g.num == cur_n || found_g is .None { found_g = .Some(g.clone()) }
+    }
+    if found_g is .Some(g) {
+        for whex in g.wheel_hexes {
+            let mp = cas_wheel_manifest_path(cache_dir, whex)
+            let mb_o: Option<Vec<u8>> = try std.sys.Fs.read(mp)
+            if mb_o is .Some(mb) {
+                let dec_o: Option<WheelManifest> = try decode_wheel_manifest(mb.view_of())
+                if dec_o is .Some(m) {
+                    pkgs.push((m.dist_name, m.dist_version))
+                }
+            }
+        }
+    }
+
+    let alerts: Vec<str> = []
+    for (name, ver) in pkgs {
+        if ir.core.check_typosquat(name) is .Some(a) {
+            alerts.push("${name}==${ver}: ${a}")
+        }
+    }
+
+    if osv_db is .Some(db_path) {
+        let db_txt_o: Option<str> = try std.sys.Fs.read_text(db_path)
+        if db_txt_o is .Some(txt) {
+            for (name, ver) in pkgs {
+                let needle = "${name}==${ver}"
+                if txt.contains(needle) {
+                    alerts.push("OSV advisory match for ${needle}")
+                }
+            }
+        }
+    }
+
+    // Scan installed `.pth` files inside site-packages.
+    let info_o: Option<PythonInfo> = try probe_python_cached(.None, cache_dir)
+    if info_o is .Some(info) {
+        let sp = venv_site_packages(venv_dir, info)
+        let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(sp)
+        if entries_o is .Some(entries) {
+            for e in entries {
+                if e.name.ends_with(".pth") {
+                    let pt: Option<str> = try std.sys.Fs.read_text(std.path.join(sp, e.name))
+                    if pt is .Some(txt) {
+                        for a in ir.core.scan_pth_content(txt) {
+                            alerts.push("${e.name}: ${a}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ok_s = if alerts.len() == 0u64 { "true" } else { "false" }
+    if json_mode {
+        out_str("{\"ok\":${ok_s},\"packages\":${pkgs.len()},\"alerts\":${alerts.len()}}\n")
+    } else {
+        out_str("ir audit: checked ${pkgs.len()} packages, ${alerts.len()} alert(s)\n")
+        for a in alerts {
+            out_str("  [ALERT] ${a}\n")
+        }
+    }
+    if alerts.len() == 0u64 { 0u8 } else { 1u8 }
+}

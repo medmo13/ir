@@ -1,0 +1,111 @@
+/// Adaptive persistent PEP 552 `.pyc` compiler worker (`ir-pycd`).
+/// Compiles all uncached `.py` files in ONE warm Python process and stores PEP 552 `.pyc`
+/// blobs in CAS so subsequent installs across ANY project/patch version do zero Python spawns.
+namespace ir
+
+pub struct PyCompileItem {
+    pub src_blake3: [u8; 32]
+    pub relpath: str
+    pub src_blob_path: str
+    pub pyc_key_hex: str
+    pub pyc_cas_path: str
+}
+
+priv fn pycd_worker_script() -> str {
+    """
+import _imp, importlib.util, marshal, os, struct, sys
+
+req_path = sys.argv[1]
+magic = importlib.util.MAGIC_NUMBER
+token = _imp.pyc_magic_number_token
+with open(req_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\\n")
+        if not line:
+            continue
+        src_path, dst_path, relpath, opt_s, checked_s = line.split("\\t")
+        opt = int(opt_s)
+        bitfield = 3 if checked_s == "1" else 1
+        with open(src_path, "rb") as sf:
+            src = sf.read()
+        code = compile(src, relpath, "exec", dont_inherit=True, optimize=opt)
+        shash = _imp.source_hash(token, src)
+        hdr = magic + struct.pack("<I", bitfield) + shash
+        payload = hdr + marshal.dumps(code)
+        parent = os.path.dirname(dst_path)
+        os.makedirs(parent, exist_ok=True)
+        tmp = dst_path + ".tmp." + str(os.getpid())
+        with open(tmp, "wb") as df:
+            df.write(payload)
+        os.chmod(tmp, 0o444)
+        os.replace(tmp, dst_path)
+"""
+}
+
+/// Ensures every item in `items` has a compiled PEP 552 `.pyc` file in CAS.
+/// Returns `(cache_hits, newly_compiled, python_spawns)`.
+pub fn ensure_pyc_batch_in_cas(
+    cache_dir: str,
+    info: PythonInfo,
+    opt_level: u8,
+    checked_pyc: bool,
+    items: [PyCompileItem],
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { CasError } {
+    let hits: u64 = 0u64
+    let req_buf = std.bytes.Bytes.new()
+    let missing: u64 = 0u64
+    let opt_s = "${opt_level}"
+    let chk_s = if checked_pyc { "1" } else { "0" }
+
+    for it in items {
+        let ex = (try std.sys.Fs.exists(it.pyc_cas_path)).unwrap_or(false)
+        if ex {
+            hits += 1u64
+        } else {
+            req_buf.push_str(it.src_blob_path)
+            req_buf.push_byte(9u8)
+            req_buf.push_str(it.pyc_cas_path)
+            req_buf.push_byte(9u8)
+            req_buf.push_str(it.relpath)
+            req_buf.push_byte(9u8)
+            req_buf.push_str(opt_s)
+            req_buf.push_byte(9u8)
+            req_buf.push_str(chk_s)
+            req_buf.push_byte(10u8)
+            missing += 1u64
+        }
+    }
+
+    if missing == 0u64 {
+        return (hits, 0u64, 0u64)
+    }
+
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir pycd tmp failed: ${kind}" }
+    }
+    let nonce = std.perf.now_ns()
+    let req_path = std.path.join(tmp_dir, "pycd-${nonce}.req")
+    std.sys.Fs.write_atomic(req_path, req_buf.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pycd manifest failed: ${kind}" }
+    }
+
+    let cmd = std.sys.command(info.real_exe)
+    cmd.args.push("-I")
+    cmd.args.push("-S")
+    cmd.args.push("-c")
+    cmd.args.push(pycd_worker_script())
+    cmd.args.push(req_path.clone())
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(req_path)
+            fail CasError.Io { msg: "pycd spawn failed: ${kind}" }
+        }
+        std.sys.Nonzero { output } => {
+            let _ = try std.sys.Fs.remove(req_path)
+            fail CasError.Io { msg: "pycd compile failed: ${output.stderr}" }
+        }
+    }
+    let _ = try std.sys.Fs.remove(req_path)
+    (hits, missing, 1u64)
+}

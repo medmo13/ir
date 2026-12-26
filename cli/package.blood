@@ -1,0 +1,21 @@
+Package {
+    name: "ir"
+    version: "0.0.15"
+    entry: "ir.main"
+    ffi: Ffi {
+        symbols: ["ir_vfs_*", "ir_net_*", "ir_sandbox_*"]
+        common: Link { c_sources: ["native/ir_vfs.c", "native/ir_net.c", "native/ir_sandbox.c"] }
+        linux: Link { libs: ["dl"] }
+    }
+    deps: [
+        Dep { name: "ir.core", caps: [] }
+        Dep { name: "toml", caps: [] }
+        Dep { name: "zip", caps: [] }
+        Dep { name: "binfmt", caps: [] }
+        Dep { name: "fuzzy", caps: [] }
+        Dep { name: "tar", caps: [] }
+        Dep { name: "jsonrpc", caps: [] }
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "mcp.stdio", caps: [.Stdio] }
+    ]
+}

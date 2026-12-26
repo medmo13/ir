@@ -1,0 +1,5 @@
+Package {
+    name: "verify"
+    src: "."
+    caps: []
+}

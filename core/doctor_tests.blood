@@ -1,0 +1,56 @@
+/// Unit tests for `ir.core` ABI/ODR/ISA doctor and supply-chain security guard.
+namespace ir.core
+
+test "doctor detects unsigned arm64 Mach-O and OpenMP ODR collision" {
+    let macho = std.bytes.Bytes.new()
+    macho.push_u32_le(binfmt.MH_MAGIC_64)
+    macho.push_u32_le(binfmt.CPU_TYPE_ARM64)
+    macho.push_u32_le(0u32)
+    macho.push_u32_le(binfmt.MH_DYLIB)
+    macho.push_u32_le(0u32)
+    macho.push_u32_le(0u32)
+    macho.push_u32_le(0u32)
+    macho.push_u32_le(0u32)
+    let mv = std.bytes.Bytes.into_vec(move macho)
+    let host = HostAbi { glibc_maj: 2u64, glibc_min: 39u64, x86_isa_level: 3u64 }
+    let sum = scan_native_binary("ext.cpython-314-darwin.so", mv.view_of(), host, false)
+    assert sum.format == "macho64"
+    assert sum.findings.len() == 1u64
+    assert sum.findings[0].kind == FindingKind.UnsignedArm64Macho
+
+    let s1 = BinarySummary {
+        path: "torch/lib/libtorch.so", format: "elf64", soname: "libtorch.so",
+        needed: ["libiomp5.so"], findings: []
+    }
+    let s2 = BinarySummary {
+        path: "scipy.libs/libopenblas.so", format: "elf64", soname: "libopenblas.so",
+        needed: ["libgomp.so.1"], findings: []
+    }
+    let odr = check_env_odr_conflicts([s1, s2])
+    assert odr.len() == 1u64
+    assert odr[0].kind == FindingKind.OpenMpCollision
+}
+
+test "typosquat detector catches transpositions and homoglyphs without false positives" {
+    assert check_typosquat("requests") is .None
+    assert check_typosquat("numpy") is .None
+    assert check_typosquat("scikit_learn") is .None
+    assert check_typosquat("reqeusts") is .Some(_)
+    assert check_typosquat("numppy") is .Some(_)
+    assert check_typosquat("pytocrh") is .Some(_)
+    // Cyrillic 'е' (U+0435 = 0xD0 0xB5) inside "rеquests"
+    assert check_typosquat("r\u{0435}quests") is .Some(_)
+}
+
+test "pth and setup.py static scanners catch code execution payloads" {
+    let benign = "import _ir_finder; _ir_finder.install()\n"
+    assert scan_pth_content(benign).len() == 0u64
+
+    let evil = "import os, subprocess; exec(open('/tmp/p').read())\n"
+    assert scan_pth_content(evil).len() >= 2u64
+
+    let sdist_evil = "import base64; exec(base64.b64decode('YWJj'))\n"
+    assert scan_sdist_setup_py(sdist_evil).len() >= 1u64
+    assert verify_pep740_subject_sha256("{\"subject\":[{\"digest\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !verify_pep740_subject_sha256("{\"digest\":{\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

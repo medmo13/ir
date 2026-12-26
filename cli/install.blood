@@ -1,0 +1,651 @@
+/// Hybrid wheel installer (`hardlink` / `reflink` / `irpack` / `irpack-merged`)
+/// backed by file-level BLAKE3 CAS, audited PEP 376 `RECORD` SHA-256, and `ir-pycd`.
+namespace ir
+
+pub struct InstallOptions {
+    pub venv_dir: str
+    pub cache_dir: str
+    pub mode: str
+    pub compile_bytecode: bool
+    pub checked_pyc: bool
+    pub verify_record: bool
+    pub opt_python: Option<str>
+    pub wheel_paths: Vec<str>
+}
+
+pub struct InstallStats {
+    pub wheels: u64
+    pub wheel_manifest_hits: u64
+    pub files_total: u64
+    pub blobs_stored_new: u64
+    pub py_files: u64
+    pub disk_files_linked: u64
+    pub pyc_hits: u64
+    pub pyc_compiled: u64
+    pub pyc_python_spawns: u64
+    pub irpack_cache_hit: bool
+    pub irpack_bytes: u64
+    pub scripts_written: u64
+    pub effective_mode: str
+    pub elapsed_us: u64
+}
+
+priv fn ends_with_ci_py(p: str) -> bool {
+    p.ends_with(".py")
+}
+
+priv fn is_dist_info_path(p: str) -> bool {
+    (try p.find(".dist-info/")).is_ok()
+}
+
+priv fn is_data_dir_path(p: str) -> bool {
+    (try p.find(".data/")).is_ok()
+}
+
+priv fn parse_metadata_field(meta: str, key: str) -> str {
+    let prefix = "${key}:"
+    for raw in meta.lines() {
+        let line = raw.trim()
+        if line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn parse_console_scripts(ep: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let in_cs = false
+    for raw in ep.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            in_cs = line == "[console_scripts]"
+            continue
+        }
+        if !in_cs { continue }
+        if (try line.find("=")) is .Ok(eq_pos) {
+            let sname = line[0..eq_pos].trim()
+            let rhs = line[eq_pos + 1u64..line.len()].trim()
+            // Strip optional extras suffix `[foo]`
+            let target = if (try rhs.find("[")) is .Ok(bp) { rhs[0..bp].trim() } else { rhs }
+            if (try target.find(":")) is .Ok(cp) {
+                let mod_name = target[0..cp].trim()
+                let fn_name = target[cp + 1u64..target.len()].trim()
+                if !sname.is_empty() && !mod_name.is_empty() && !fn_name.is_empty() {
+                    out.push((sname, mod_name, fn_name))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn py_relpath_to_module(relpath: str) -> (str, bool) {
+    let without_py = relpath[0..relpath.len() - 3u64].clone()
+    if without_py.ends_with("/__init__") {
+        let dir = without_py[0..without_py.len() - 9u64].clone()
+        return (dir.replace("/", "."), true)
+    }
+    if without_py == "__init__" {
+        return ("", true)
+    }
+    (without_py.replace("/", "."), false)
+}
+
+priv fn pyc_dest_relpath(py_relpath: str, cache_tag: str) -> str {
+    let base = py_relpath[0..py_relpath.len() - 3u64]
+    if (try base.find("/")).is_ok() {
+        let parent = (try std.path.parent(base)).unwrap_or("")
+        let stem = if parent.is_empty() { base } else { base[parent.len() + 1u64..base.len()] }
+        std.path.join(parent, "__pycache__/${stem}.${cache_tag}.pyc")
+    } else {
+        "__pycache__/${base}.${cache_tag}.pyc"
+    }
+}
+
+priv fn make_dir_once(dir: str, mut seen: Set<str>) needs { std.sys.Fs } fails { CasError } {
+    if seen.contains(dir) { return }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir ${dir} failed: ${kind}" }
+    }
+    let _ = seen.insert(dir.clone())
+}
+
+priv fn ensure_parent_cached(path: str, mut seen: Set<str>) needs { std.sys.Fs } fails { CasError } {
+    let p_o: Option<str> = try std.path.parent(path)
+    if p_o is .Some(parent) {
+        if !parent.is_empty() {
+            make_dir_once(parent, mut seen)?
+        }
+    }
+}
+
+priv fn record_disk_ancestors(relpath: str, mut disk_dirs: Set<str>) {
+    let cur = relpath.clone()
+    while true {
+        let p_o: Option<str> = try std.path.parent(cur)
+        if p_o is .Some(parent) {
+            if parent.is_empty() || parent == "." { break }
+            let _ = disk_dirs.insert(parent.clone())
+            cur = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn close_map_logged(move map: std.ReadMap) {
+    let closed: Option<()> = try map.close()
+    if closed is .None {
+        return
+    }
+}
+
+/// Ingests one `.whl` archive into file-level BLAKE3 CAS and returns its cached `WheelManifest`.
+priv fn ingest_wheel(
+    wheel_path: str,
+    cache_dir: str,
+    verify_record: bool,
+) -> (WheelManifest, bool, u64) needs { std.sys.Fs, IrVfsSys } fails { CasError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(wheel_path)) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mmap wheel failed: ${kind}" }
+    }
+    let wb3 = std.hash.blake3(map.view_of())
+    let whex = bytes32_to_hex(wb3)
+    let mpath = cas_wheel_manifest_path(cache_dir, whex)
+
+    let cached_o: Option<Vec<u8>> = try std.sys.Fs.read(mpath)
+    if cached_o is .Some(mb) {
+        let dec_o: Option<WheelManifest> = try decode_wheel_manifest(mb.view_of())
+        if dec_o is .Some(m) {
+            close_map_logged(move map)
+            return (m, true, 0u64)
+        }
+    }
+
+    let zopts = zip.Options {
+        max_entries: 65_536u64
+        max_archive_bytes: 1_073_741_824u64
+        max_entry_bytes: 536_870_912u64
+        max_inflated_bytes: 2_147_483_648u64
+        max_inflate_bytes: 536_870_912u64
+    }
+    let arch = zip.Archive.from_bytes_with(map.view_of(), zopts) catch {
+        e => {
+            close_map_logged(move map)
+            fail CasError.Io { msg: "invalid wheel zip ${wheel_path}: ${e}" }
+        }
+    }
+    close_map_logged(move map)
+
+    let scratch = zip.DecodeScratch.new()
+    let entries = arch.entries()
+    let entry_cnt = entries.len()
+
+    // Locate `.dist-info/RECORD` and metadata files first.
+    let record_path = ""
+    let meta_txt = ""
+    let ep_txt = ""
+    let tl_txt = ""
+    let dec_buf: Vec<u8> = Vec.with_capacity(65_536u64)
+
+    let i: u64 = 0u64
+    while i < entry_cnt {
+        let ep = entries[i].path
+        if is_dist_info_path(ep) {
+            if ep.ends_with("/RECORD") {
+                record_path = ep.clone()
+            } else if ep.ends_with("/METADATA") {
+                dec_buf.clear()
+                let _ = arch.bytes_at_into(i, zopts, mut scratch, mut dec_buf) catch {
+                    e => fail CasError.Io { msg: "read METADATA failed: ${e}" }
+                }
+                meta_txt = (try std.text.from_utf8_slice(dec_buf.view_of())).unwrap_or("")
+            } else if ep.ends_with("/entry_points.txt") {
+                dec_buf.clear()
+                let _ = arch.bytes_at_into(i, zopts, mut scratch, mut dec_buf) catch {
+                    e => fail CasError.Io { msg: "read entry_points.txt failed: ${e}" }
+                }
+                ep_txt = (try std.text.from_utf8_slice(dec_buf.view_of())).unwrap_or("")
+            } else if ep.ends_with("/top_level.txt") {
+                dec_buf.clear()
+                let _ = arch.bytes_at_into(i, zopts, mut scratch, mut dec_buf) catch {
+                    e => fail CasError.Io { msg: "read top_level.txt failed: ${e}" }
+                }
+                tl_txt = (try std.text.from_utf8_slice(dec_buf.view_of())).unwrap_or("")
+            }
+        }
+        i += 1u64
+    }
+
+    let rec_map: Map<str, RecordEntry> = Map.new()
+    if verify_record {
+        if record_path.is_empty() {
+            fail CasError.BadRecord { msg: "wheel missing .dist-info/RECORD: ${wheel_path}" }
+        }
+        dec_buf.clear()
+        let _ = arch.bytes_into(record_path, zopts, mut scratch, mut dec_buf) catch {
+            e => fail CasError.Io { msg: "read RECORD failed: ${e}" }
+        }
+        let rec_txt = std.text.from_utf8_slice(dec_buf.view_of()) catch {
+            std.Malformed { .. } => fail CasError.BadRecord { msg: "RECORD is not valid UTF-8" }
+        }
+        rec_map = parse_pep376_record(rec_txt, record_path)?
+    }
+
+    let files: Vec<WheelFileRecord> = Vec.with_capacity(entry_cnt)
+    let new_blobs: u64 = 0u64
+    i = 0u64
+    while i < entry_cnt {
+        let ep = entries[i].path
+        if ep.ends_with("/") {
+            i += 1u64
+            continue
+        }
+        if !is_safe_wheel_relpath(ep) {
+            fail CasError.BadRecord { msg: "unsafe wheel entry path: ${ep}" }
+        }
+        // Check Unix symlink attribute (`0o120000`) in external_attrs upper 16 bits.
+        let unix_mode = entries[i].external_attrs >> 16u32
+        if (unix_mode & 0o170000u32) == 0o120000u32 {
+            fail CasError.BadRecord { msg: "symlink entry rejected in wheel: ${ep}" }
+        }
+        let is_exec = (unix_mode & 0o111u32) != 0u32
+
+        dec_buf.clear()
+        let _ = arch.bytes_at_into(i, zopts, mut scratch, mut dec_buf) catch {
+            e => fail CasError.Io { msg: "inflate ${ep} failed: ${e}" }
+        }
+        if verify_record {
+            verify_record_entry_bytes(rec_map, ep, dec_buf.view_of())?
+        }
+        let b3 = std.hash.blake3(dec_buf.view_of())
+        let bhex = bytes32_to_hex(b3)
+        let bp = cas_blob_path(cache_dir, bhex, 0u64)
+        let st_o: Option<std.sys.Stat> = try std.sys.Fs.stat(bp)
+        let need_write = true
+        if st_o is .Some(st) {
+            if st.len == dec_buf.len() { need_write = false }
+        }
+        if need_write {
+            let _ = cas_put_blob_durable(cache_dir, dec_buf.view_of())?
+            new_blobs += 1u64
+        }
+        files.push(WheelFileRecord {
+            relpath: ep.clone()
+            blake3: b3
+            size: dec_buf.len()
+            is_exec
+        })
+        i += 1u64
+    }
+
+    if verify_record && rec_map.len() != files.len() {
+        fail CasError.MissingEntry { path: wheel_path.clone() }
+    }
+
+    let dname = parse_metadata_field(meta_txt, "Name")
+    let dver = parse_metadata_field(meta_txt, "Version")
+    let manifest = WheelManifest {
+        wheel_blake3: wb3
+        dist_name: dname
+        dist_version: dver
+        metadata: meta_txt
+        entry_points: ep_txt
+        top_level: tl_txt
+        files
+    }
+    let enc = encode_wheel_manifest(manifest)
+    let _ = try ensure_parent_dir(mpath)
+    let _ = try std.sys.Fs.write_durable(mpath, enc.view_of(), std.os.SyncMode.Stable)
+    (manifest, false, new_blobs)
+}
+
+priv fn write_console_scripts(
+    venv_dir: str,
+    info: PythonInfo,
+    ep_txt: str,
+    mut seen_dirs: Set<str>,
+) -> u64 needs { std.sys.Fs, IrVfsSys } fails { CasError } {
+    let scripts = parse_console_scripts(ep_txt)
+    if scripts.len() == 0u64 { return 0u64 }
+    let bin_dir = std.path.join(venv_dir, "bin")
+    make_dir_once(bin_dir, mut seen_dirs)?
+    let abs_venv = std.sys.Fs.resolve(venv_dir) catch {
+        std.sys.IoError { .. } => venv_dir.clone()
+    }
+    let py_abs = std.path.join(abs_venv, "bin/python")
+    let written: u64 = 0u64
+    for (sname, mod_name, fn_name) in scripts {
+        let body = "#!${py_abs}\nimport sys\nfrom ${mod_name} import ${fn_name}\nif __name__ == '__main__':\n    sys.exit(${fn_name}())\n"
+        let dst = std.path.join(bin_dir, sname)
+        std.sys.Fs.write_atomic(dst, std.bytes.of_str(body).view_of()) catch {
+            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write script ${dst} failed: ${kind}" }
+        }
+        vfs_chmod_best_effort(dst, 0o755u32)
+        written += 1u64
+    }
+    written
+}
+
+priv fn compute_env_irpack_key(manifests: [WheelManifest], info: PythonInfo, checked_pyc: bool) -> [u8; 32] {
+    let hashes: Vec<str> = Vec.with_capacity(manifests.len())
+    for m in manifests {
+        hashes.push(bytes32_to_hex(m.wheel_blake3))
+    }
+    hashes.sort()
+    let b = std.bytes.Bytes.new()
+    b.push_str("irpack-merged-v1")
+    b.push_u32_le(info.magic_u32)
+    b.push_byte(if checked_pyc { 1u8 } else { 0u8 })
+    b.push_byte(if info.free_threaded { 1u8 } else { 0u8 })
+    for h in hashes {
+        b.push_str(h)
+        b.push_byte(10u8)
+    }
+    std.hash.blake3(b.view_of())
+}
+
+pub fn install_wheels_cmd(opts: InstallOptions) -> InstallStats needs { std.sys.Fs, std.sys.Process, IrVfsSys } fails { CasError } {
+    let t0 = std.perf.now_ns()
+    let info = probe_python_cached(opts.opt_python, opts.cache_dir)?
+    let sp_dir = venv_site_packages(opts.venv_dir, info)
+    let trash_dir = std.path.join(opts.venv_dir, ".ir-trash")
+    let ir_gens = std.path.join(opts.venv_dir, ".ir/generations")
+    let seen_dirs: Set<str> = Set.new()
+    make_dir_once(sp_dir, mut seen_dirs)?
+    make_dir_once(trash_dir, mut seen_dirs)?
+    make_dir_once(ir_gens, mut seen_dirs)?
+
+    let caps = probe_fs_caps(sp_dir)
+    let cas_cfg = CasConfig {
+        max_links_cap: caps.max_links_cap
+        prefer_reflink: caps.mode == StorageMode.Reflink
+    }
+    let effective_mode = if opts.mode == "auto" {
+        match caps.mode {
+            StorageMode.Reflink => "reflink"
+            StorageMode.Hardlink => "hardlink"
+            StorageMode.IrPackPerWheel => "irpack"
+            StorageMode.IrPackMerged => "irpack-merged"
+        }
+    } else {
+        opts.mode.clone()
+    }
+    let use_irpack = effective_mode == "irpack" || effective_mode == "irpack-merged"
+
+    // 1. Ingest all wheels into CAS (warm `.irwl` hits bypass ZIP inflate & SHA-256).
+    let manifests: Vec<WheelManifest> = Vec.with_capacity(opts.wheel_paths.len())
+    let manifest_hits: u64 = 0u64
+    let new_blobs: u64 = 0u64
+    let files_total: u64 = 0u64
+    for wp in opts.wheel_paths {
+        let (m, hit, nb) = ingest_wheel(wp, opts.cache_dir, opts.verify_record)?
+        if hit { manifest_hits += 1u64 }
+        new_blobs += nb
+        files_total += m.files.len()
+        manifests.push(m)
+    }
+
+    let py_files: u64 = 0u64
+    let disk_linked: u64 = 0u64
+    let pyc_hits: u64 = 0u64
+    let pyc_compiled: u64 = 0u64
+    let pyc_spawns: u64 = 0u64
+    let scripts_written: u64 = 0u64
+    let irpack_cache_hit = false
+    let irpack_bytes: u64 = 0u64
+    let nonce: u64 = std.perf.now_ns()
+
+    if use_irpack {
+        let packs_dir = std.path.join(sp_dir, ".ir_packs")
+        make_dir_once(packs_dir, mut seen_dirs)?
+        let pack_key = compute_env_irpack_key(manifests.view_of(), info, opts.checked_pyc)
+        let pack_hex = bytes32_to_hex(pack_key)
+        let cas_pack = cas_irpack_path(opts.cache_dir, pack_hex)
+
+        // Identify package dirs needing on-disk presence (C extensions, data files, .pth).
+        let disk_dirs: Set<str> = Set.new()
+        let py_items: Vec<PyCompileItem> = []
+        let mi: u64 = 0u64
+        while mi < manifests.len() {
+            let m = manifests[mi]
+            for f in m.files {
+                let rp = f.relpath
+                if is_dist_info_path(rp) || is_data_dir_path(rp) { continue }
+                if ends_with_ci_py(rp) {
+                    py_files += 1u64
+                    if !irpack_cache_hit {
+                        let bhex = bytes32_to_hex(f.blake3)
+                        let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
+                        let pyc_hex = bytes32_to_hex(pyc_k)
+                        py_items.push(PyCompileItem {
+                            src_blake3: f.blake3
+                            relpath: rp.clone()
+                            src_blob_path: cas_blob_path(opts.cache_dir, bhex, 0u64)
+                            pyc_key_hex: pyc_hex.clone()
+                            pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
+                        })
+                    }
+                } else {
+                    record_disk_ancestors(rp, mut disk_dirs)
+                }
+            }
+            mi += 1u64
+        }
+
+        let cas_pack_st: Option<std.sys.Stat> = try std.sys.Fs.stat(cas_pack)
+        if cas_pack_st is .Some(st) {
+            irpack_cache_hit = true
+            irpack_bytes = st.len
+        } else {
+            let (ph, pc, ps) = ensure_pyc_batch_in_cas(
+                opts.cache_dir, info, 0u8, opts.checked_pyc, py_items.view_of(),
+            )?
+            pyc_hits = ph
+            pyc_compiled = pc
+            pyc_spawns = ps
+
+            let pack_mods: Vec<ir.core.IrPackModuleInput> = Vec.with_capacity(py_files)
+            let pack_dists: Vec<ir.core.IrPackDistInput> = Vec.with_capacity(manifests.len())
+            mi = 0u64
+            while mi < manifests.len() {
+                let m = manifests[mi]
+                pack_dists.push(ir.core.IrPackDistInput {
+                    name: m.dist_name.clone()
+                    version: m.dist_version.clone()
+                    metadata: m.metadata.clone()
+                    entry_points: m.entry_points.clone()
+                    top_level: m.top_level.clone()
+                })
+                for f in m.files {
+                    let rp = f.relpath
+                    if is_dist_info_path(rp) || is_data_dir_path(rp) || !ends_with_ci_py(rp) { continue }
+                    let (mod_name, is_pkg) = py_relpath_to_module(rp)
+                    if mod_name.is_empty() { continue }
+                    let pkg_dir = (try std.path.parent(rp)).unwrap_or("")
+                    let has_disk = is_pkg && !pkg_dir.is_empty() && disk_dirs.contains(pkg_dir)
+                    let bhex = bytes32_to_hex(f.blake3)
+                    let src_raw = std.sys.Fs.read(cas_blob_path(opts.cache_dir, bhex, 0u64)) catch {
+                        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read py src failed: ${kind}" }
+                    }
+                    let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
+                    let pyc_raw = std.sys.Fs.read(cas_pyc_path(opts.cache_dir, bytes32_to_hex(pyc_k))) catch {
+                        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyc failed: ${kind}" }
+                    }
+                    if pyc_raw.len() <= 16u64 {
+                        fail CasError.Io { msg: "corrupt cached pyc for ${rp}" }
+                    }
+                    let code_only = pyc_raw.slice(16u64, pyc_raw.len())
+                    pack_mods.push(ir.core.IrPackModuleInput {
+                        fullname: mod_name
+                        relpath: rp.clone()
+                        code_bytes: code_only
+                        src_bytes: src_raw
+                        is_pkg
+                        has_disk_dir: has_disk
+                        dist_idx: mi.to_u32()
+                    })
+                }
+                mi += 1u64
+            }
+            let base_flags = ir.core.IRPACK_FLAG_ENV_MERGED | (if info.free_threaded { ir.core.IRPACK_FLAG_FREE_THREADED } else { 0u32 })
+            let pack_vec = ir.core.encode_irpack(info.magic_u32, 12u32, base_flags, pack_mods.view_of(), pack_dists.view_of()) catch {
+                e => fail CasError.Io { msg: "encode_irpack failed: ${e}" }
+            }
+            irpack_bytes = pack_vec.len()
+            ensure_parent_dir(cas_pack) catch {
+                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "mkdir irpack cache failed: ${kind}" }
+            }
+            std.sys.Fs.write_durable(cas_pack, pack_vec.view_of(), std.os.SyncMode.Stable) catch {
+                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write irpack failed: ${kind}" }
+            }
+            vfs_chmod_best_effort(cas_pack, 0o444u32)
+        }
+
+        // Link the single cached `env.irpack` into `.ir_packs/env.irpack`.
+        let venv_pack = std.path.join(packs_dir, "env.irpack")
+        let _ = try std.sys.Fs.remove(venv_pack)
+        let lrc = vfs_link_or_clone(cas_pack, venv_pack, cas_cfg.prefer_reflink)
+        if lrc != 0i32 && lrc != 1i32 {
+            let raw = std.sys.Fs.read(cas_pack) catch {
+                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read cas irpack failed: ${kind}" }
+            }
+            std.sys.Fs.write_atomic(venv_pack, raw.view_of()) catch {
+                std.sys.IoError { kind, .. } => fail CasError.Io { msg: "copy venv irpack failed: ${kind}" }
+            }
+        }
+        disk_linked += 1u64
+
+        // Materialize ONLY hybrid non-.py files (.so/.pyd/data/.pth) and console scripts on disk.
+        for m in manifests {
+            for f in m.files {
+                let rp = f.relpath
+                if is_dist_info_path(rp) || is_data_dir_path(rp) { continue }
+                if ends_with_ci_py(rp) { continue }
+                let dst = std.path.join(sp_dir, rp)
+                ensure_parent_cached(dst, mut seen_dirs)?
+                let bhex = bytes32_to_hex(f.blake3)
+                cas_link_blob_sharded(opts.cache_dir, bhex, dst, trash_dir, nonce, cas_cfg)?
+                nonce += 1u64
+                disk_linked += 1u64
+            }
+            scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
+        }
+
+        // Write `manifest.txt`, `_ir_finder.py`, and `ir_bootstrap.pth`.
+        let manifest_path = std.path.join(packs_dir, "manifest.txt")
+        let finder_path = std.path.join(sp_dir, "_ir_finder.py")
+        let pth_path = std.path.join(sp_dir, "ir_bootstrap.pth")
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("env.irpack\n").view_of()) catch {
+            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write manifest.txt failed: ${kind}" }
+        }
+        std.sys.Fs.write_atomic(finder_path, std.bytes.of_str(ir.core.ir_finder_py_source()).view_of()) catch {
+            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write _ir_finder.py failed: ${kind}" }
+        }
+        std.sys.Fs.write_atomic(pth_path, std.bytes.of_str(ir.core.ir_bootstrap_pth_source()).view_of()) catch {
+            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write ir_bootstrap.pth failed: ${kind}" }
+        }
+    } else {
+        // Classic hardlink/reflink mode with optional zero-spawn warm `.pyc` linking.
+        let py_items: Vec<PyCompileItem> = []
+        let py_targets: Vec<str> = []
+        for m in manifests {
+            for f in m.files {
+                let rp = f.relpath
+                if is_data_dir_path(rp) { continue }
+                let dst = std.path.join(sp_dir, rp)
+                ensure_parent_cached(dst, mut seen_dirs)?
+                let bhex = bytes32_to_hex(f.blake3)
+                cas_link_blob_sharded(opts.cache_dir, bhex, dst, trash_dir, nonce, cas_cfg)?
+                nonce += 1u64
+                disk_linked += 1u64
+                if ends_with_ci_py(rp) && !is_dist_info_path(rp) {
+                    py_files += 1u64
+                    if opts.compile_bytecode {
+                        let pyc_k = compute_pyc_cas_key(info.magic_u32, 0u8, info.free_threaded, opts.checked_pyc, f.blake3)
+                        let pyc_hex = bytes32_to_hex(pyc_k)
+                        py_items.push(PyCompileItem {
+                            src_blake3: f.blake3
+                            relpath: rp.clone()
+                            src_blob_path: cas_blob_path(opts.cache_dir, bhex, 0u64)
+                            pyc_key_hex: pyc_hex.clone()
+                            pyc_cas_path: cas_pyc_path(opts.cache_dir, pyc_hex)
+                        })
+                        py_targets.push(std.path.join(sp_dir, pyc_dest_relpath(rp, info.cache_tag)))
+                    }
+                }
+            }
+            scripts_written += write_console_scripts(opts.venv_dir, info, m.entry_points, mut seen_dirs)?
+        }
+
+        if opts.compile_bytecode && py_items.len() > 0u64 {
+            let (ph, pc, ps) = ensure_pyc_batch_in_cas(
+                opts.cache_dir, info, 0u8, opts.checked_pyc, py_items.view_of(),
+            )?
+            pyc_hits = ph
+            pyc_compiled = pc
+            pyc_spawns = ps
+
+            let pi: u64 = 0u64
+            while pi < py_items.len() {
+                let p_dst = py_targets[pi]
+                ensure_parent_cached(p_dst, mut seen_dirs)?
+                let p_src = py_items[pi].pyc_cas_path
+                let lrc = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
+                if lrc != 0i32 && lrc != 1i32 {
+                    let _ = try vfs_move_aside_to_trash(p_dst, trash_dir, nonce)
+                    let lrc2 = vfs_link_or_clone(p_src, p_dst, cas_cfg.prefer_reflink)
+                    if lrc2 != 0i32 && lrc2 != 1i32 {
+                        let raw = std.sys.Fs.read(p_src) catch {
+                            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyc failed: ${kind}" }
+                        }
+                        std.sys.Fs.write_atomic(p_dst, raw.view_of()) catch {
+                            std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyc failed: ${kind}" }
+                        }
+                    }
+                }
+                nonce += 1u64
+                disk_linked += 1u64
+                pi += 1u64
+            }
+        }
+    }
+
+    // Flush mutated directories before publishing the generation pointer (SimFs crash invariant).
+    for d in seen_dirs.items_view() {
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))
+    }
+
+    // Durable generation commit record (`.ir/generations/gen-NNNNNN.irg` + `current-gen`).
+    let w_hexes: Vec<str> = Vec.with_capacity(manifests.len())
+    let g_files: Vec<str> = []
+    for m in manifests {
+        w_hexes.push(bytes32_to_hex(m.wheel_blake3))
+        for f in m.files {
+            if !is_data_dir_path(f.relpath) {
+                g_files.push(f.relpath.clone())
+            }
+        }
+    }
+    let _ = commit_generation(opts.venv_dir, "install-wheels", effective_mode, w_hexes.view_of(), g_files.view_of())?
+
+    let t1 = std.perf.now_ns()
+    InstallStats {
+        wheels: manifests.len()
+        wheel_manifest_hits: manifest_hits
+        files_total
+        blobs_stored_new: new_blobs
+        py_files
+        disk_files_linked: disk_linked
+        pyc_hits
+        pyc_compiled
+        pyc_python_spawns: pyc_spawns
+        irpack_cache_hit
+        irpack_bytes
+        scripts_written
+        effective_mode
+        elapsed_us: (t1 - t0) / 1000u64
+    }
+}

@@ -1,0 +1,41 @@
+/// Fail-closed OS sandbox wrapper (`ir run --sandbox`).
+namespace ir
+
+pub extern service IrSandboxSys {
+    fn ir_sandbox_probe_abi() -> i32 = "ir_sandbox_probe_abi";
+    fn ir_sandbox_exec_python(
+        py_exe: std.ffi.CStr,
+        target: std.ffi.CStr,
+        allow_write_dir: std.ffi.CStr,
+        allow_net: i32,
+    ) -> i32 = "ir_sandbox_exec_python";
+}
+
+pub fn sandbox_probe_abi() -> i32 needs { IrSandboxSys } {
+    IrSandboxSys.ir_sandbox_probe_abi()
+}
+
+/// Replaces the current process with a Landlock-restricted Python execution.
+/// Fails closed with exit code `126` if the kernel lacks Landlock support.
+pub fn sandbox_exec_python(
+    py_exe: str,
+    target: str,
+    allow_write_dir: str,
+    allow_net: bool,
+) -> u8 needs { IrSandboxSys, std.sys.Stdio } {
+    let rc: i32 = provide { std.mem.Arena } {
+        let cp_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(py_exe)
+        let ct_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(target)
+        let cw_o: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(allow_write_dir)
+        if cp_o is .Some(cp) && ct_o is .Some(ct) && cw_o is .Some(cw) {
+            let net_f: i32 = if allow_net { 1i32 } else { 0i32 }
+            IrSandboxSys.ir_sandbox_exec_python(cp, ct, cw, net_f)
+        } else {
+            126i32
+        }
+    }
+    if rc == 126i32 {
+        err_str("ir run --sandbox: Landlock sandbox unavailable or denied (fail-closed exit 126)")
+    }
+    rc.to_u8()
+}

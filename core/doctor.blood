@@ -1,0 +1,208 @@
+/// Pure-Blood native binary ABI / ODR / ISA doctor backed by `pkg/binfmt` (`caps: []`).
+/// Scans ELF64 (`.so`), PE32+ (`.pyd`/`.dll`), and Mach-O 64 (`.dylib`/`.so`) in memory.
+namespace ir.core
+
+@derive(Eq, Show, Copy)
+pub enum FindingKind {
+    GlibcTooNew
+    IsaTooNew
+    UnsignedArm64Macho
+    OpenMpCollision
+    DuplicateSoname
+    MissingWindowsDll
+    MalformedBinary
+}
+
+pub struct DoctorFinding {
+    pub kind: FindingKind
+    pub path: str
+    pub detail: str
+}
+
+pub struct BinarySummary {
+    pub path: str
+    pub format: str
+    pub soname: str
+    pub needed: Vec<str>
+    pub findings: Vec<DoctorFinding>
+}
+
+@derive(Copy)
+pub struct HostAbi {
+    pub glibc_maj: u64
+    pub glibc_min: u64
+    pub x86_isa_level: u64
+}
+
+priv fn parse_ver_pair(s: str) -> Option<(u64, u64)> {
+    let parts = s.split(".")
+    if parts.len() < 2u64 { return .None }
+    let a: Option<u64> = try std.num.parse_u64(parts[0])
+    let b: Option<u64> = try std.num.parse_u64(parts[1])
+    if a is .Some(maj) && b is .Some(min) {
+        return .Some((maj, min))
+    }
+    .None
+}
+
+priv fn version_exceeds(need_maj: u64, need_min: u64, host_maj: u64, host_min: u64) -> bool {
+    if need_maj > host_maj { return true }
+    if need_maj == host_maj && need_min > host_min { return true }
+    false
+}
+
+/// Scans one native binary byte buffer against `host` ABI/ISA capabilities.
+pub fn scan_native_binary(
+    path: str,
+    bytes: [u8],
+    host: HostAbi,
+    deep_isa: bool,
+) -> BinarySummary {
+    let findings: Vec<DoctorFinding> = []
+    let needed: Vec<str> = []
+    let soname = ""
+
+    if bytes.len() < 4u64 {
+        findings.push(DoctorFinding { kind: FindingKind.MalformedBinary, path: path.clone(), detail: "truncated header" })
+        return BinarySummary { path: path.clone(), format: "unknown", soname, needed, findings }
+    }
+
+    // 1. ELF64
+    if bytes[0] == 0x7fu8 && bytes[1] == 0x45u8 && bytes[2] == 0x4cu8 && bytes[3] == 0x46u8 {
+        let .Some(elf) = binfmt.parse_elf64(bytes) else {
+            findings.push(DoctorFinding { kind: FindingKind.MalformedBinary, path: path.clone(), detail: "invalid ELF64" })
+            return BinarySummary { path: path.clone(), format: "elf64", soname, needed, findings }
+        }
+        if binfmt.dynamic_info(bytes, elf) is .Some(dyn_i) {
+            soname = dyn_i.soname.clone() ?? ""
+            for n in dyn_i.needed {
+                needed.push(n.clone())
+            }
+        }
+        if binfmt.glibc_needs(bytes, elf) is .Some(gn) {
+            let max_s = gn.max.clone()
+            if !max_s.is_empty() && host.glibc_maj > 0u64 {
+                let stripped = binfmt.strip_glibc(max_s)
+                if parse_ver_pair(stripped) is .Some((maj, min)) {
+                    if version_exceeds(maj, min, host.glibc_maj, host.glibc_min) {
+                        findings.push(DoctorFinding {
+                            kind: FindingKind.GlibcTooNew
+                            path: path.clone()
+                            detail: "requires ${max_s} > host GLIBC_${host.glibc_maj}.${host.glibc_min}"
+                        })
+                    }
+                }
+            }
+        }
+        if binfmt.x86_isa_needed(bytes, elf) is .Some(note) {
+            let need_lvl: u64 = if (note.needed & binfmt.X86_ISA_1_V4) != 0u32 {
+                4u64
+            } else if (note.needed & binfmt.X86_ISA_1_V3) != 0u32 {
+                3u64
+            } else if (note.needed & binfmt.X86_ISA_1_V2) != 0u32 {
+                2u64
+            } else {
+                1u64
+            }
+            if need_lvl > host.x86_isa_level {
+                findings.push(DoctorFinding {
+                    kind: FindingKind.IsaTooNew
+                    path: path.clone()
+                    detail: "requires x86-64-v${need_lvl} > host v${host.x86_isa_level}"
+                })
+            }
+        }
+        if deep_isa && host.x86_isa_level < 3u64 {
+            if binfmt.find_section(bytes, elf, ".text") is .Some(sidx) {
+                if binfmt.section_bytes(bytes, elf, sidx) is .Some(txt) {
+                    let scan = binfmt.scan_x86_64(txt)
+                    if binfmt.uses_bmi_or_fma(scan) {
+                        findings.push(DoctorFinding {
+                            kind: FindingKind.IsaTooNew
+                            path: path.clone()
+                            detail: "deep .text scan detected BMI/FMA instructions"
+                        })
+                    }
+                }
+            }
+        }
+        return BinarySummary { path: path.clone(), format: "elf64", soname, needed, findings }
+    }
+
+    // 2. PE32 / PE32+
+    if bytes[0] == 0x4du8 && bytes[1] == 0x5au8 {
+        if binfmt.parse_pe(bytes) is .Some(pe) {
+            let dlls = binfmt.imported_dlls(bytes, pe)
+            for d in dlls {
+                needed.push(d.clone())
+                let kind = binfmt.classify_dll(d)
+                if kind == binfmt.DllKind.Unlisted {
+                    if d.contains("cuda") || d.contains("cudart") || d.contains("cublas") || d.contains("msvcp140") {
+                        findings.push(DoctorFinding {
+                            kind: FindingKind.MissingWindowsDll
+                            path: path.clone()
+                            detail: "external runtime DLL dependency: ${d}"
+                        })
+                    }
+                }
+            }
+        }
+        return BinarySummary { path: path.clone(), format: "pe", soname, needed, findings }
+    }
+
+    // 3. Mach-O 64 (thin LE `0xFEEDFACF`)
+    let magic32 = std.bytes.load_u32_le(bytes, 0u64)
+    if magic32 == binfmt.MH_MAGIC_64 {
+        let cpu = std.bytes.load_u32_le(bytes, 4u64)
+        if cpu == binfmt.CPU_TYPE_ARM64 && !binfmt.is_signed(bytes) {
+            findings.push(DoctorFinding {
+                kind: FindingKind.UnsignedArm64Macho
+                path: path.clone()
+                detail: "unsigned arm64 Mach-O (macOS requires ad-hoc LC_CODE_SIGNATURE)"
+            })
+        }
+        return BinarySummary { path: path.clone(), format: "macho64", soname, needed, findings }
+    }
+
+    BinarySummary { path: path.clone(), format: "other", soname, needed, findings }
+}
+
+/// Checks cross-wheel OpenMP ODR conflicts (`libiomp5` + `libgomp`) and duplicate SONAMEs.
+pub fn check_env_odr_conflicts(summaries: [BinarySummary]) -> Vec<DoctorFinding> {
+    let out: Vec<DoctorFinding> = []
+    let saw_iomp = false
+    let saw_gomp = false
+    let iomp_path = ""
+    let gomp_path = ""
+    let sonames: Map<str, str> = Map.new()
+
+    for s in summaries {
+        if !s.soname.is_empty() {
+            if sonames.lookup(s.soname) is .Some(prev) {
+                if prev != s.path {
+                    out.push(DoctorFinding {
+                        kind: FindingKind.DuplicateSoname
+                        path: s.path.clone()
+                        detail: "SONAME ${s.soname} also provided by ${prev}"
+                    })
+                }
+            } else {
+                sonames.insert(s.soname.clone(), s.path.clone())
+            }
+        }
+        for n in s.needed {
+            if n.contains("libiomp5") { saw_iomp = true; iomp_path = s.path.clone() }
+            if n.contains("libgomp") { saw_gomp = true; gomp_path = s.path.clone() }
+        }
+        if s.soname.contains("libiomp5") { saw_iomp = true; iomp_path = s.path.clone() }
+        if s.soname.contains("libgomp") { saw_gomp = true; gomp_path = s.path.clone() }
+    }
+    if saw_iomp && saw_gomp {
+        out.push(DoctorFinding {
+            kind: FindingKind.OpenMpCollision
+            path: iomp_path
+            detail: "mixed OpenMP runtimes loaded (libiomp5 with libgomp from ${gomp_path})"
+        })
+    }
+    out
+}

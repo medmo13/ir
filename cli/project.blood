@@ -1,0 +1,492 @@
+/// Drop-in `uv` project & `pip` workflows: `init`, `add`, `remove`, `sync`, `pip`, `tree`,
+/// `python`, and `cache`.
+namespace ir
+
+pub fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = "."
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--name" || a == "--python" {
+            i += 2u64
+            continue
+        }
+        if !a.starts_with("-") {
+            dir = a
+            break
+        }
+        i += 1u64
+    }
+    let default_name = if dir == "." { "app" } else { dir }
+    let name = flag_val(args, "--name") ?? default_name
+    let pyver = flag_val(args, "--python") ?? "3.14"
+
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir init: mkdir failed (${kind})")
+            return 1u8
+        }
+    }
+    let pyproj = "[project]\nname = \"${name}\"\nversion = \"0.1.0\"\nrequires-python = \">=${pyver}\"\ndependencies = []\n"
+    let p_path = std.path.join(dir, "pyproject.toml")
+    if !(try std.sys.Fs.exists(p_path)).unwrap_or(false) {
+        std.sys.Fs.write_atomic(p_path, std.bytes.of_str(pyproj).view_of()) catch {
+            std.sys.IoError { kind, .. } => {
+                err_str("ir init: write pyproject.toml failed (${kind})")
+                return 1u8
+            }
+        }
+    }
+    let pv_path = std.path.join(dir, ".python-version")
+    let _ = try std.sys.Fs.write_atomic(pv_path, std.bytes.of_str("${pyver}\n").view_of())
+    let main_path = std.path.join(dir, "main.py")
+    if !(try std.sys.Fs.exists(main_path)).unwrap_or(false) {
+        let _ = try std.sys.Fs.write_atomic(main_path, std.bytes.of_str("def main():\n    print(\"Hello from ${name}!\")\n\nif __name__ == \"__main__\":\n    main()\n").view_of())
+    }
+    let gi_path = std.path.join(dir, ".gitignore")
+    if !(try std.sys.Fs.exists(gi_path)).unwrap_or(false) {
+        let _ = try std.sys.Fs.write_atomic(gi_path, std.bytes.of_str(".venv/\n.ir/\n__pycache__/\n").view_of())
+    }
+    out_str("Initialized project '${name}' in ${dir}\n")
+    0u8
+}
+
+priv fn extract_req_name(spec: str) -> str {
+    let s = spec.trim()
+    let cut = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 61u8 || c == 60u8 || c == 62u8 || c == 33u8 || c == 126u8 || c == 91u8 || c == 59u8 || c == 32u8 {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    let raw = s[0..cut].trim()
+    (try ir.core.normalize_name(raw)).unwrap_or(raw)
+}
+
+priv fn parse_project_deps(pyproj_txt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_deps = false
+    for raw in pyproj_txt.lines() {
+        let t = raw.trim()
+        if t.starts_with("#") { continue }
+        if t.starts_with("dependencies") && t.contains("[") {
+            in_deps = !t.contains("]")
+            if t.contains("]") && (try t.find("[")) is .Ok(l) && (try t.find("]")) is .Ok(r) {
+                let inner = t[l + 1u64..r].clone()
+                for item in inner.split(",") {
+                    let s = item.trim().replace("\"", "").replace("'", "")
+                    if !s.is_empty() { out.push(s) }
+                }
+            }
+            continue
+        }
+        if in_deps {
+            if t.contains("]") { in_deps = false; continue }
+            let s = t.replace(",", "").replace("\"", "").replace("'", "").trim()
+            if !s.is_empty() { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn write_project_deps(pyproj_path: str, deps: [str]) needs { std.sys.Fs } fails { CasError } {
+    let orig = std.sys.Fs.read_text(pyproj_path) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "read pyproject.toml failed: ${kind}" }
+        std.Malformed { .. } => fail CasError.Io { msg: "pyproject.toml not UTF-8" }
+    }
+    let arr_b = std.bytes.Bytes.new()
+    arr_b.push_str("dependencies = [")
+    if deps.len() > 0u64 {
+        arr_b.push_str("\n")
+        for d in deps {
+            arr_b.push_str("    \"${d}\",\n")
+        }
+    }
+    arr_b.push_str("]")
+    let arr_s = arr_b.to_str() ?? "dependencies = []"
+
+    let out = std.bytes.Bytes.new()
+    let skipping = false
+    let replaced = false
+    for raw in orig.lines() {
+        let t = raw.trim()
+        if skipping {
+            if t.contains("]") { skipping = false }
+            continue
+        }
+        if t.starts_with("dependencies") && t.contains("[") && !replaced {
+            out.push_str("${arr_s}\n")
+            replaced = true
+            if !t.contains("]") { skipping = true }
+            continue
+        }
+        out.push_str("${raw}\n")
+    }
+    if !replaced {
+        out.push_str("${arr_s}\n")
+    }
+    std.sys.Fs.write_atomic(pyproj_path, out.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail CasError.Io { msg: "write pyproject.toml failed: ${kind}" }
+    }
+}
+
+priv fn resolve_wheels_in_dir(find_dir: str, reqs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let picked: Vec<str> = []
+    let entries_o: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(find_dir)
+    let .Some(entries) = entries_o else { return picked }
+    for req in reqs {
+        let want = extract_req_name(req)
+        let best_file = ""
+        let best_score: i64 = -1i64
+        for e in entries {
+            if !e.name.ends_with(".whl") { continue }
+            let parts = e.name.split("-")
+            if parts.len() < 5u64 { continue }
+            let pkg_norm = (try ir.core.normalize_name(parts[0])).unwrap_or(parts[0].clone())
+            if pkg_norm != want { continue }
+            let sc = ir.core.score_wheel_filename(e.name, 3u64, 14u64, "linux", "x86_64")
+            if sc > best_score {
+                best_score = sc
+                best_file = std.path.join(find_dir, e.name)
+            }
+        }
+        if !best_file.is_empty() {
+            picked.push(best_file)
+        }
+    }
+    picked
+}
+
+pub fn write_ir_stamp(venv_dir: str, project_dir: str) needs { std.sys.Fs } {
+    let py_b = (try std.sys.Fs.read(std.path.join(project_dir, "pyproject.toml"))).unwrap_or([])
+    let lk_b = (try std.sys.Fs.read(std.path.join(project_dir, ".ir/lock.bin"))).unwrap_or([])
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(std.hash.blake3(py_b.view_of()))
+    buf.push_bytes(std.hash.blake3(lk_b.view_of()))
+    let stamp_hex = bytes32_to_hex(std.hash.blake3(buf.view_of()))
+    let ir_dir = std.path.join(venv_dir, ".ir")
+    let _ = try std.sys.Fs.make_dir_all(ir_dir)
+    let _ = try std.sys.Fs.write_atomic(std.path.join(ir_dir, "ir-stamp"), std.bytes.of_str("${stamp_hex}\n").view_of())
+}
+
+pub fn is_ir_stamp_fresh(venv_dir: str, project_dir: str) -> bool needs { std.sys.Fs } {
+    let stamp_o: Option<str> = try std.sys.Fs.read_text(std.path.join(venv_dir, ".ir/ir-stamp"))
+    let .Some(saved) = stamp_o else { return false }
+    let py_b = (try std.sys.Fs.read(std.path.join(project_dir, "pyproject.toml"))).unwrap_or([])
+    let lk_b = (try std.sys.Fs.read(std.path.join(project_dir, ".ir/lock.bin"))).unwrap_or([])
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(std.hash.blake3(py_b.view_of()))
+    buf.push_bytes(std.hash.blake3(lk_b.view_of()))
+    let want = bytes32_to_hex(std.hash.blake3(buf.view_of()))
+    saved.trim() == want
+}
+
+pub fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } {
+    let project = flag_val(args, "--project") ?? "."
+    let find_links = flag_val(args, "--find-links")
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let pyproj_path = std.path.join(project, "pyproject.toml")
+    let orig = std.sys.Fs.read_text(pyproj_path) catch {
+        std.sys.IoError { kind, .. } => {
+            err_str("ir add: cannot read pyproject.toml (${kind})")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            err_str("ir add: pyproject.toml is not UTF-8")
+            return 1u8
+        }
+    }
+    let deps = parse_project_deps(orig)
+    let i: u64 = 1u64
+    let added: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--project" || a == "--find-links" || a == "--index-url" || a == "--cache-dir" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        let wname = extract_req_name(a)
+        let dup = false
+        for d in deps {
+            if extract_req_name(d) == wname { dup = true }
+        }
+        if !dup {
+            deps.push(a.clone())
+            added += 1u64
+        }
+        i += 1u64
+    }
+    write_project_deps(pyproj_path, deps.view_of()) catch {
+        e => {
+            err_str("ir add: ${e}")
+            return 1u8
+        }
+    }
+    out_str("Added ${added} dependency(ies) to ${pyproj_path}\n")
+    if find_links is .Some(fl) {
+        let venv_dir = std.path.join(project, ".venv")
+        let _ = create_venv_fast(venv_dir, .None, cache_dir) catch {
+            e => { err_str("ir add venv: ${e}"); return 1u8 }
+        }
+        let whls = resolve_wheels_in_dir(fl, deps.view_of())
+        if whls.len() > 0u64 {
+            let st = install_wheels_cmd(InstallOptions {
+                venv_dir: venv_dir.clone()
+                cache_dir
+                mode: "auto"
+                compile_bytecode: true
+                checked_pyc: false
+                verify_record: true
+                opt_python: .None
+                wheel_paths: whls
+            }) catch {
+                e => { err_str("ir add sync: ${e}"); return 1u8 }
+            }
+            write_ir_stamp(venv_dir, project)
+            out_str("Synced ${st.wheels} wheels (${st.files_total} files) in ${st.elapsed_us} us\n")
+        }
+    }
+    0u8
+}
+
+pub fn cmd_remove(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let project = flag_val(args, "--project") ?? "."
+    let pyproj_path = std.path.join(project, "pyproject.toml")
+    let orig = std.sys.Fs.read_text(pyproj_path) catch {
+        std.sys.IoError { kind, .. } => { err_str("ir remove: ${kind}"); return 1u8 }
+        std.Malformed { .. } => { err_str("ir remove: bad utf-8"); return 1u8 }
+    }
+    let rm_set: Set<str> = Set.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--project" { i += 2u64; continue }
+        if a.starts_with("-") { i += 1u64; continue }
+        let _ = rm_set.insert(extract_req_name(a))
+        i += 1u64
+    }
+    let deps = parse_project_deps(orig)
+    let kept: Vec<str> = []
+    for d in deps {
+        if !rm_set.contains(extract_req_name(d)) {
+            kept.push(d.clone())
+        }
+    }
+    write_project_deps(pyproj_path, kept.view_of()) catch {
+        e => { err_str("ir remove: ${e}"); return 1u8 }
+    }
+    out_str("Removed ${deps.len() - kept.len()} dependency(ies)\n")
+    0u8
+}
+
+pub fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } {
+    let project = flag_val(args, "--project") ?? "."
+    let venv_dir = flag_val(args, "--venv") ?? std.path.join(project, ".venv")
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let find_links = flag_val(args, "--find-links")
+    let mode = flag_val(args, "--mode") ?? "auto"
+    let compile_bc = has_flag(args, "--compile-bytecode")
+    let json_mode = has_flag(args, "--json")
+
+    let _ = create_venv_fast(venv_dir, .None, cache_dir) catch {
+        e => { err_str("ir sync venv: ${e}"); return 1u8 }
+    }
+    let pyproj_path = std.path.join(project, "pyproject.toml")
+    let txt_o: Option<str> = try std.sys.Fs.read_text(pyproj_path)
+    let deps = if txt_o is .Some(t) { parse_project_deps(t) } else { [] }
+    if find_links is .Some(fl) && deps.len() > 0u64 {
+        let whls = resolve_wheels_in_dir(fl, deps.view_of())
+        let st = install_wheels_cmd(InstallOptions {
+            venv_dir: venv_dir.clone()
+            cache_dir
+            mode
+            compile_bytecode: compile_bc
+            checked_pyc: false
+            verify_record: true
+            opt_python: .None
+            wheel_paths: whls
+        }) catch {
+            e => { err_str("ir sync install: ${e}"); return 1u8 }
+        }
+        write_ir_stamp(venv_dir, project)
+        if json_mode {
+            out_str("{\"ok\":true,\"wheels\":${st.wheels},\"files\":${st.files_total},\"elapsed_us\":${st.elapsed_us}}\n")
+        } else {
+            out_str("Synced ${st.wheels} wheels (${st.files_total} files) in ${st.elapsed_us} us\n")
+        }
+        return 0u8
+    }
+    write_ir_stamp(venv_dir, project)
+    if json_mode {
+        out_str("{\"ok\":true,\"wheels\":0,\"files\":0}\n")
+    } else {
+        out_str("Environment ${venv_dir} is up to date\n")
+    }
+    0u8
+}
+
+pub fn cmd_pip(args: Vec<str>) -> u8 needs { std.sys.Host, IrVfsSys, IrNetSys } {
+    if args.len() < 2 {
+        err_str("usage: ir pip <install|list|freeze|uninstall> [OPTIONS...]")
+        return 2u8
+    }
+    let sub = args[1]
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    let venv_dir = flag_val(args, "--venv") ?? ".venv"
+    let json_mode = has_flag(args, "--json")
+
+    if sub == "list" || sub == "freeze" {
+        let gens = list_generations(venv_dir)
+        let cur_n = current_generation_num(venv_dir)
+        let found: Option<GenerationRecord> = .None
+        for g in gens {
+            if g.num == cur_n || found is .None { found = .Some(g.clone()) }
+        }
+        if found is .Some(g) {
+            if json_mode { out_str("[") }
+            let first = true
+            for whex in g.wheel_hexes {
+                let mp = cas_wheel_manifest_path(cache_dir, whex)
+                let mb_o: Option<Vec<u8>> = try std.sys.Fs.read(mp)
+                if mb_o is .Some(mb) {
+                    let dec_o: Option<WheelManifest> = try decode_wheel_manifest(mb.view_of())
+                    if dec_o is .Some(m) {
+                        if json_mode {
+                            if !first { out_str(",") }
+                            out_str("{\"name\":\"${m.dist_name}\",\"version\":\"${m.dist_version}\"}")
+                            first = false
+                        } else if sub == "freeze" {
+                            out_str("${m.dist_name}==${m.dist_version}\n")
+                        } else {
+                            out_str("${m.dist_name}\t${m.dist_version}\n")
+                        }
+                    }
+                }
+            }
+            if json_mode { out_str("]\n") }
+        } else if json_mode {
+            out_str("[]\n")
+        }
+        return 0u8
+    }
+
+    if sub == "install" {
+        let mode = flag_val(args, "--mode") ?? "auto"
+        let opt_py = flag_val(args, "--python")
+        let find_links = flag_val(args, "--find-links")
+        let index_url = flag_val(args, "--index-url") ?? "https://pypi.org/simple"
+        let compile_bc = has_flag(args, "--compile-bytecode")
+        let offline = has_flag(args, "--offline") || has_flag(args, "--no-index")
+        let req_hashes = has_flag(args, "--require-hashes")
+        let want_delta = has_flag(args, "--delta")
+        let _ = ir.core.can_use_range_delta(want_delta, req_hashes, false)
+
+        let whls: Vec<str> = []
+        let specs: Vec<str> = []
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--venv" || a == "--cache-dir" || a == "--mode" || a == "--python" || a == "--find-links" || a == "--index-url" {
+                i += 2u64
+                continue
+            }
+            if a == "-r" && i + 1u64 < args.len() {
+                let rtxt = std.sys.Fs.read_text(args[i + 1u64]) catch {
+                    std.sys.IoError { kind, .. } => { err_str("ir pip install: read -r failed (${kind})"); return 1u8 }
+                    std.Malformed { .. } => { err_str("ir pip install: bad utf-8 in -r"); return 1u8 }
+                }
+                for raw in rtxt.lines() {
+                    let ln = raw.trim()
+                    if ln.is_empty() || ln.starts_with("#") || ln.starts_with("-") { continue }
+                    if ln.ends_with(".whl") { whls.push(ln) } else { specs.push(ln) }
+                }
+                i += 2u64
+                continue
+            }
+            if a.starts_with("-") { i += 1u64; continue }
+            if a.ends_with(".whl") { whls.push(a.clone()) } else { specs.push(a.clone()) }
+            i += 1u64
+        }
+
+        if specs.len() > 0u64 {
+            if find_links is .Some(fl) {
+                for w in resolve_wheels_in_dir(fl, specs.view_of()) {
+                    whls.push(w.clone())
+                }
+            } else if !offline {
+                for sp in specs {
+                    let name = extract_req_name(sp)
+                    let idx_files = fetch_simple_index(index_url, name, cache_dir, false) catch {
+                        e => { err_str("ir pip install fetch ${name}: ${e}"); return 1u8 }
+                    }
+                    let best_s: i64 = -1i64
+                    let best_i: u64 = 0u64
+                    let fi: u64 = 0u64
+                    while fi < idx_files.len() {
+                        if !idx_files[fi].yanked {
+                            let sc = ir.core.score_wheel_filename(idx_files[fi].filename, 3u64, 14u64, "linux", "x86_64")
+                            if sc > best_s { best_s = sc; best_i = fi }
+                        }
+                        fi += 1u64
+                    }
+                    if best_s >= 0i64 {
+                        let wf = idx_files[best_i]
+                        let wp = fetch_wheel_verified(wf.url, wf.filename, wf.sha256_hex, cache_dir) catch {
+                            e => { err_str("ir pip install wheel ${wf.filename}: ${e}"); return 1u8 }
+                        }
+                        whls.push(wp)
+                    }
+                }
+            }
+        }
+        if whls.len() == 0u64 {
+            err_str("ir pip install: no matching wheels found")
+            return 1u8
+        }
+        let st = install_wheels_cmd(InstallOptions {
+            venv_dir: venv_dir.clone()
+            cache_dir
+            mode
+            compile_bytecode: compile_bc
+            checked_pyc: false
+            verify_record: true
+            opt_python: opt_py
+            wheel_paths: whls
+        }) catch {
+            e => { err_str("ir pip install failed: ${e}"); return 1u8 }
+        }
+        if json_mode {
+            out_str("{\"ok\":true,\"wheels\":${st.wheels},\"files\":${st.files_total},\"elapsed_us\":${st.elapsed_us}}\n")
+        } else {
+            out_str("Installed ${st.wheels} wheel(s) (${st.files_total} files) in ${st.elapsed_us} us\n")
+        }
+        return 0u8
+    }
+
+    err_str("ir pip: unsupported subcommand '${sub}'")
+    2u8
+}
+
+pub fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let sub = if args.len() >= 2 { args[1] } else { "dir" }
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    if sub == "dir" {
+        out_str("${cache_dir}\n")
+        return 0u8
+    }
+    if sub == "clean" {
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+        out_str("Cleaned ${cache_dir}\n")
+        return 0u8
+    }
+    err_str("usage: ir cache <dir|clean>")
+    2u8
+}

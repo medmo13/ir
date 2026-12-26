@@ -1,0 +1,217 @@
+/// Pure-Blood RFC 9110 `If-Range` validator, crypto integrity matrix,
+/// deterministic 32 KiB Zstd metadata dictionary codec, and PEP 425 wheel tag scorer (`caps: []`).
+namespace ir.core
+
+pub const WHEEL_TAIL_RANGE_BYTES: u64 = 65_584u64
+pub const IR_ZSTD_DICT_ID: u32 = 0x4952_0001u32
+pub const IRZD_MAGIC: u32 = 0x445a_5249u32
+pub const IRZD_HEADER_LEN: u64 = 8u64
+pub const IR_ZSTD_DICT_LEN: u64 = 32_768u64
+
+@derive(Eq, Show, Copy)
+pub enum DeltaError {
+    BadHeader
+    DictMismatch { got: u32 }
+    OutputTooLarge { limit: u64 }
+    CorruptStream
+}
+
+/// Hard-disables Range delta whenever outer-wheel hashes or PEP 740 attestations are required.
+pub fn can_use_range_delta(opt_in_delta: bool, require_hashes: bool, verify_attestations: bool) -> bool {
+    opt_in_delta && !require_hashes && !verify_attestations
+}
+
+/// RFC 9110 §13.1.5 `If-Range` validator: rejects weak ETags (`W/`/`w/`) and same-second dates.
+pub fn select_if_range_header(
+    etag: str,
+    last_modified: str,
+    date_hdr: str,
+    min_age_ok: bool,
+) -> Option<str> {
+    let et = etag.trim()
+    if !et.is_empty() {
+        if et.starts_with("W/") || et.starts_with("w/") {
+            return .None
+        }
+        if et.len() >= 2u64 && et.byte(0u64) == 34u8 && et.byte(et.len() - 1u64) == 34u8 {
+            return .Some(et.clone())
+        }
+        return .None
+    }
+    let lm = last_modified.trim()
+    let dt = date_hdr.trim()
+    if !lm.is_empty() && !dt.is_empty() && lm != dt && min_age_ok {
+        return .Some(lm.clone())
+    }
+    .None
+}
+
+/// Builds a deterministic 32 KiB raw-content Zstd dictionary seeded with PEP 691 JSON,
+/// PEP 508 markers, and wheel platform tag vocabulary.
+pub fn build_ir_metadata_zstd_dict() -> std.compress.zstd.Dict {
+    let seed = std.bytes.Bytes.with_capacity(IR_ZSTD_DICT_LEN)
+    let phrases: Vec<str> = [
+        "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\""
+        "\",\"files\":[{\"filename\":\""
+        "\",\"url\":\"https://files.pythonhosted.org/packages/"
+        "\",\"hashes\":{\"sha256\":\""
+        "\"},\"requires-python\":\">=3."
+        "\",\"dist-info-metadata\":{\"sha256\":\""
+        "\"},\"yanked\":false,\"size\":"
+        "\"manylinux_2_17_x86_64.manylinux2014_x86_64.whl\""
+        "\"manylinux_2_28_x86_64.whl\""
+        "\"manylinux_2_17_aarch64.manylinux2014_aarch64.whl\""
+        "\"macosx_11_0_arm64.whl\""
+        "\"macosx_10_13_x86_64.whl\""
+        "\"win_amd64.whl\""
+        "\"py3-none-any.whl\""
+        "\"py2.py3-none-any.whl\""
+        "cp310-cp310-"
+        "cp311-cp311-"
+        "cp312-cp312-"
+        "cp313-cp313-"
+        "cp314-cp314-"
+        "abi3-"
+        "Requires-Dist: "
+        "sys_platform == 'linux'"
+        "sys_platform == 'win32'"
+        "sys_platform == 'darwin'"
+        "python_version >= '3.10'"
+        "python_version >= '3.11'"
+        "python_version >= '3.12'"
+        "python_version >= '3.13'"
+        "python_version >= '3.14'"
+        "platform_machine == 'x86_64'"
+        "platform_machine == 'aarch64'"
+        "\"core-metadata\":{\"sha256\":\""
+        "\"data-dist-info-metadata\":true"
+    ]
+    while seed.len() < IR_ZSTD_DICT_LEN {
+        for p in phrases {
+            if seed.len() >= IR_ZSTD_DICT_LEN { break }
+            let rem = IR_ZSTD_DICT_LEN - seed.len()
+            if p.len() <= rem {
+                seed.push_str(p)
+            } else {
+                seed.push_bytes(p[0..rem])
+            }
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move seed)
+    std.compress.zstd.Dict.raw_content(vec.view_of())
+}
+
+/// Compresses PEP 691 index JSON using the deterministic 32 KiB dictionary + `IRZD` framing.
+pub fn compress_index_metadata(json_bytes: [u8]) -> Vec<u8> {
+    let dict = build_ir_metadata_zstd_dict()
+    let z = std.compress.zstd.compress_with_dict(json_bytes, dict)
+    let out = std.bytes.Bytes.with_capacity(IRZD_HEADER_LEN + z.len())
+    out.push_u32_le(IRZD_MAGIC)
+    out.push_u32_le(IR_ZSTD_DICT_ID)
+    out.push_bytes(z.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompresses an `IRZD`-framed dictionary-compressed index payload with a strict bomb cap.
+pub fn decompress_index_metadata(frame: [u8], max_out: u64) -> Vec<u8> fails { DeltaError } {
+    if frame.len() < IRZD_HEADER_LEN {
+        fail DeltaError.BadHeader
+    }
+    let magic = std.bytes.load_u32_le(frame, 0u64)
+    if magic != IRZD_MAGIC {
+        fail DeltaError.BadHeader
+    }
+    let did = std.bytes.load_u32_le(frame, 4u64)
+    if did != IR_ZSTD_DICT_ID {
+        fail DeltaError.DictMismatch { got: did }
+    }
+    let cap = if max_out > 67_108_864u64 { 67_108_864u64 } else { max_out }
+    let dict = build_ir_metadata_zstd_dict()
+    std.compress.zstd.decompress_with_dict(frame[IRZD_HEADER_LEN..frame.len()], dict, cap) catch {
+        std.compress.zstd.Error.OutputTooLarge => fail DeltaError.OutputTooLarge { limit: cap }
+        _ => fail DeltaError.CorruptStream
+    }
+}
+
+priv fn tag_list_contains(list: str, target: str) -> bool {
+    for part in list.split(".") {
+        if part == target { return true }
+    }
+    false
+}
+
+/// Scores a PEP 425 wheel filename for `(py_major, py_minor, os_tag, arch_tag)`.
+/// Returns `< 0` if incompatible, else higher = better match.
+pub fn score_wheel_filename(
+    filename: str,
+    py_major: u64,
+    py_minor: u64,
+    os_tag: str,
+    arch_tag: str,
+) -> i64 {
+    if !filename.ends_with(".whl") { return -1i64 }
+    let stem = filename[0..filename.len() - 4u64].clone()
+    let parts = stem.split("-")
+    if parts.len() < 5u64 { return -1i64 }
+    let n = parts.len()
+    let pytag = parts[n - 3u64]
+    let abitag = parts[n - 2u64]
+    let plattag = parts[n - 1u64]
+
+    let cp = "cp${py_major}${py_minor}"
+    let py_maj = "py${py_major}"
+
+    // Platform score
+    let plat_score: i64 = -1i64
+    if plattag == "any" || tag_list_contains(plattag, "any") {
+        plat_score = 10i64
+    } else if os_tag == "linux" {
+        if plattag.contains("linux") && plattag.contains(arch_tag) && !plattag.contains("musl") {
+            plat_score = 100i64
+        } else if plattag.contains("musl") && plattag.contains(arch_tag) {
+            plat_score = -1i64
+        }
+    } else if os_tag == "darwin" {
+        if plattag.contains("macosx") && plattag.contains(arch_tag) {
+            plat_score = 100i64
+        } else if plattag.contains("macosx") && plattag.contains("universal2") {
+            plat_score = 90i64
+        }
+    } else if os_tag == "win32" {
+        if plattag.contains("win_amd64") && arch_tag == "x86_64" {
+            plat_score = 100i64
+        } else if plattag.contains("win_arm64") && arch_tag == "aarch64" {
+            plat_score = 100i64
+        }
+    }
+    if plat_score < 0i64 { return -1i64 }
+
+    // Python + ABI score
+    if tag_list_contains(pytag, cp) && tag_list_contains(abitag, cp) {
+        return plat_score + 1000i64
+    }
+    if tag_list_contains(pytag, cp) && tag_list_contains(abitag, "abi3") {
+        return plat_score + 800i64
+    }
+    // Check older cp3X-abi3 wheels (abi3 is forward-compatible within Python 3).
+    if py_major == 3u64 && tag_list_contains(abitag, "abi3") {
+        for p in pytag.split(".") {
+            if p.starts_with("cp3") && p.len() >= 4u64 {
+                let minor_o: Option<u64> = try std.num.parse_u64(p[3..p.len()])
+                if minor_o is .Some(m) {
+                    if m <= py_minor {
+                        return plat_score + 700i64 + m.to_i64()
+                    }
+                }
+            }
+        }
+    }
+    if (tag_list_contains(pytag, cp) || tag_list_contains(pytag, py_maj) || tag_list_contains(pytag, "py2.py3")) && tag_list_contains(abitag, "none") {
+        let py_bonus: i64 = if tag_list_contains(pytag, cp) { 500i64 } else { 400i64 }
+        return plat_score + py_bonus
+    }
+    if pytag.contains("py3") && abitag == "none" {
+        return plat_score + 390i64
+    }
+    -1i64
+}

@@ -1,0 +1,64 @@
+namespace ir.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_lock_budget(data: [u8], py_hash: [u8; 32], chk: bool) -> LockSummary fails { LockError } {
+    verify_lock_bin_bytes(data, py_hash, chk)?
+}
+
+test "lockfile round-trips uv.lock TOML 1.0 and verifies .ir/lock.bin with zero allocs" {
+    let sample = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "charset-normalizer" },
+    { name = "urllib3" },
+    { name = "certifi" },
+]
+
+[[package]]
+name = "charset-normalizer"
+version = "3.4.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "urllib3"
+version = "2.2.3"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "certifi"
+version = "2024.8.30"
+source = { registry = "https://pypi.org/simple" }
+"""
+    let g = parse_uv_lock_bytes(sample)?
+    assert g.version == 1u32
+    assert g.packages.len() == 4
+    assert g.packages[0].deps.len() == 3
+
+    let emitted = emit_uv_lock_toml(g)
+    let g2 = parse_uv_lock_bytes(emitted.view_of())?
+    assert g2.packages.len() == 4
+
+    let py_hash = std.hash.blake3("[project]\nname = \"demo\"\n")
+    let bin = encode_lock_bin(g, py_hash, 0u64)
+    let sum = verify_lock_budget(bin.view_of(), py_hash, true)?
+    assert sum.pkg_count == 4u32
+    assert sum.edge_count == 3u32
+    assert sum.pyproject_match
+    assert sum.checksum_ok
+
+    // Fast path without re-hashing full file
+    let sum_fast = verify_lock_budget(bin.view_of(), py_hash, false)?
+    assert sum_fast.pkg_count == 4u32
+
+    // Detect single-bit tamper in payload
+    let bad = bin
+    let bad_view = bad.slice_mut(0, bad.len())
+    bad_view[10] = bad_view[10] ^ 1u8
+    assert (try verify_lock_bin_bytes(bad.view_of(), py_hash, true)).is_err()
+}

@@ -1,0 +1,41 @@
+namespace ir.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn norm_into_budget(raw: [u8], mut out: std.bytes.Bytes) -> u64 fails { Pep503Error } {
+    normalize_into(raw, mut out)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn eq_norm_budget(a: [u8], b: [u8]) -> bool {
+    names_eq_norm(a, b)
+}
+
+test "pep503 normalizes runs of separators and uppercase" {
+    assert normalize_name("Friendly-Bard")? == "friendly-bard"
+    assert normalize_name("FRIENDLY___BAR..BAZ")? == "friendly-bar-baz"
+    assert normalize_name("typing_extensions")? == "typing-extensions"
+    assert normalize_name("scikit_learn")? == "scikit-learn"
+    assert normalize_name("requests")? == "requests"
+    assert is_normalized("typing-extensions")
+    assert !is_normalized("typing_extensions")
+    assert !is_normalized("a--b")
+    assert !is_normalized("")
+}
+
+test "pep503 streaming equality and hash match canonical forms" {
+    assert eq_norm_budget("Foo___Bar..Baz", "foo-bar-baz")
+    assert eq_norm_budget("Zope.Interface", "zope_interface")
+    assert !eq_norm_budget("foo-bar", "foobar")
+    assert norm_hash64("Foo___Bar..Baz") == norm_hash64("foo-bar-baz")
+    assert norm_hash64("Requests") == norm_hash64("requests")
+}
+
+test "pep503 rejects invalid bytes and enforces zero heap allocations" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let n = norm_into_budget("PyTorch__CUDA..12", mut buf)?
+    assert n == 15
+    assert buf.view_of() == b"pytorch-cuda-12"
+    assert (try normalize_name("bad name")).is_err()
+    assert (try normalize_name("bad/name")).is_err()
+    assert (try normalize_name("")).is_err()
+}

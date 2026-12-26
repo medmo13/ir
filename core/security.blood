@@ -1,0 +1,143 @@
+/// Supply-chain guard (`caps: []`): 3-stage homoglyph + Damerau-Levenshtein + fuzzy
+/// typo-squat detector, static `.pth` / `setup.py` malware scanner, and PEP 740 subject match.
+namespace ir.core
+
+@derive(Eq, Show)
+pub enum SecurityAlert {
+    Homoglyph { pkg: str }
+    TypoSquat { pkg: str, similar_to: str, dist: u64 }
+    UnsafePth { detail: str }
+    UnsafeSetupPy { detail: str }
+}
+
+pub fn top_pypi_corpus() -> Vec<str> {
+    [
+        "requests", "numpy", "pandas", "scipy", "torch", "pytorch", "urllib3", "certifi",
+        "charset-normalizer", "idna", "cryptography", "pydantic", "fastapi",
+        "flask", "django", "pytest", "ruff", "mypy", "boto3", "botocore",
+        "click", "pyyaml", "packaging", "setuptools", "wheel", "pip",
+        "jinja2", "markupsafe", "matplotlib", "scikit-learn", "transformers",
+    ]
+}
+
+/// Checks if a package name contains non-ASCII confusable bytes (mixed Cyrillic/Greek homoglyphs).
+pub fn has_confusable_non_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) >= 128u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Exact optimal string alignment (Damerau-Levenshtein) distance for short ASCII package names.
+pub fn damerau_levenshtein(a: [u8], b: [u8]) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    if m > 64u64 || n > 64u64 { return 99u64 }
+    let w = n + 1u64
+    let dp: Vec<u64> = Vec.filled((m + 1u64) * w, 0u64)
+    let i: u64 = 0u64
+    while i <= m {
+        dp[i * w] = i
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j <= n {
+        dp[j] = j
+        j += 1u64
+    }
+    i = 1u64
+    while i <= m {
+        j = 1u64
+        while j <= n {
+            let cost: u64 = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let del = dp[(i - 1u64) * w + j] + 1u64
+            let ins = dp[i * w + (j - 1u64)] + 1u64
+            let sub = dp[(i - 1u64) * w + (j - 1u64)] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            if i > 1u64 && j > 1u64 && a[i - 1u64] == b[j - 2u64] && a[i - 2u64] == b[j - 1u64] {
+                let tr = dp[(i - 2u64) * w + (j - 2u64)] + 1u64
+                if tr < best { best = tr }
+            }
+            dp[i * w + j] = best
+            j += 1u64
+        }
+        i += 1u64
+    }
+    dp[m * w + n]
+}
+
+/// 3-stage typo-squat & homoglyph detector against popular PyPI packages.
+pub fn check_typosquat(pkg_name: str) -> Option<SecurityAlert> {
+    if has_confusable_non_ascii(pkg_name) {
+        return .Some(SecurityAlert.Homoglyph { pkg: pkg_name.clone() })
+    }
+    let norm = (try normalize_name(pkg_name)).unwrap_or(pkg_name.clone())
+    let corpus = top_pypi_corpus()
+    for good in corpus {
+        if norm == good { return .None }
+    }
+    // Stage 2: Damerau-Levenshtein distance == 1
+    for good in corpus {
+        let d = damerau_levenshtein(norm, good)
+        if d == 1u64 {
+            return .Some(SecurityAlert.TypoSquat { pkg: norm, similar_to: good.clone(), dist: 1u64 })
+        }
+    }
+    // Stage 3: High fuzzy prefix/swap match on names >= 6 chars
+    if norm.len() >= 6u64 {
+        let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+        for good in corpus {
+            if good.len() >= 6u64 && norm.len() <= good.len() + 2u64 && good.len() <= norm.len() + 2u64 {
+                if matcher.score_only(good, norm) is .Some(sc) {
+                    if sc >= (good.len().to_i64() * 22i64) && damerau_levenshtein(norm, good) <= 2u64 {
+                        return .Some(SecurityAlert.TypoSquat { pkg: norm, similar_to: good.clone(), dist: 2u64 })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Static scanner for malicious executable `.pth` startup files.
+pub fn scan_pth_content(txt: str) -> Vec<SecurityAlert> {
+    let out: Vec<SecurityAlert> = []
+    for raw in txt.lines() {
+        let ln = raw.trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        if ln.starts_with("import ") || ln.starts_with("import\t") {
+            let dangerous: Vec<str> = [
+                "exec(", "eval(", "subprocess", "socket", "urllib", "base64", "os.system", "ctypes", "__import__",
+            ]
+            for pat in dangerous {
+                if ln.contains(pat) {
+                    out.push(SecurityAlert.UnsafePth { detail: "suspicious token '${pat}' in executable .pth line" })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Static pre-build heuristic scanner for untrusted sdist `setup.py` files.
+pub fn scan_sdist_setup_py(src: str) -> Vec<SecurityAlert> {
+    let out: Vec<SecurityAlert> = []
+    let pats: Vec<str> = ["base64.b64decode", "curl ", "wget ", "socket.connect", "subprocess.Popen", "os.system("]
+    for p in pats {
+        if src.contains(p) {
+            out.push(SecurityAlert.UnsafeSetupPy { detail: "setup.py contains '${p}'" })
+        }
+    }
+    out
+}
+
+/// Checks whether a PEP 740 attestation DSSE payload JSON contains the exact expected SHA-256 hex.
+pub fn verify_pep740_subject_sha256(statement_json: str, expected_sha256_hex: str) -> bool {
+    if expected_sha256_hex.len() != 64u64 { return false }
+    statement_json.contains("\"sha256\":\"${expected_sha256_hex}\"") || statement_json.contains("\"sha256\": \"${expected_sha256_hex}\"")
+}

@@ -12,9 +12,9 @@ Three ready-to-paste thread options. Every post is verified strictly under 280 X
 ```text
 uv is ultraviolet. ir is infrarouge.
 
-That crimson flash was ir installing 29 packages (966 .py + .pyc) in real time: 7.9 ms.
+That crimson flash was ir installing 29 packages (966 .py + .pyc) in 7.9 ms.
 
-2.89 MiB in @blood_lang. libc.so.6 only. Still packed: ELF doctor, Landlock sandbox, 0.38 ms undo, OCI builder & MCP server.
+2.89 MiB in @blood_lang. Links libc only. Still packed: ELF doctor, Landlock sandbox, 0.38 ms undo, OCI builder & MCP server.
 
 https://github.com/medmo13/ir
 ```
